@@ -33,6 +33,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorriso
       - name: Build the selected Ectobase simulator
         run: |
           set -euo pipefail

@@ -97,6 +97,9 @@ func TestCentralSimulator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !t.Run("provider_binary", func(t *testing.T) { exerciseSidecar(t, env, req, registry) }) {
+		return
+	}
 	for range 2 {
 		out, err := d.CreateMachine(ctx, req)
 		if err != nil {
