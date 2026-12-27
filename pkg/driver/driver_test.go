@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,9 +15,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
+	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/client-go/clientset/versioned/fake"
 	"github.com/ectobase/ectobase/pkg/ocidisk"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
@@ -156,6 +159,7 @@ func TestInvalidInputNeverCreatesInfrastructure(t *testing.T) {
 		{"missing secret", func(r *mcm.CreateMachineRequest) { r.Secret = nil }},
 		{"wrong provider", func(r *mcm.CreateMachineRequest) { r.MachineClass.Provider = "other" }},
 		{"missing UID", func(r *mcm.CreateMachineRequest) { r.Machine.UID = "" }},
+		{"encoded placeholder", func(r *mcm.CreateMachineRequest) { r.Secret.Data["userData"] = []byte("%3C%3CBOOTSTRAP_TOKEN%3E%3E") }},
 		{"missing token", func(r *mcm.CreateMachineRequest) { delete(r.Secret.Data, "token") }},
 		{"plaintext endpoint", func(r *mcm.CreateMachineRequest) { r.Secret.Data["endpoint"] = []byte("http://central") }},
 		{"missing bootstrap", func(r *mcm.CreateMachineRequest) { delete(r.Secret.Data, "userData") }},
@@ -331,7 +335,13 @@ func TestNameCollisionCannotAdoptDeleteOrProvision(t *testing.T) {
 	_, err := d.CreateMachine(t.Context(), req)
 	wantCode(t, err, codes.AlreadyExists)
 	_, err = d.DeleteMachine(t.Context(), &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
-	wantCode(t, err, codes.FailedPrecondition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	req.Machine.DeletionTimestamp = &now
+	_, err = d.GetMachineStatus(t.Context(), &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
+	wantCode(t, err, codes.NotFound)
 	for _, a := range c.Actions() {
 		if a.GetVerb() != "get" {
 			t.Errorf("unexpected %s on foreign name", a.GetVerb())
@@ -358,9 +368,14 @@ func TestRealClientUsesCurrentSecretAndRedactsFailures(t *testing.T) {
 		if r.URL.Path != "/apis/compute.ectobase.dev/v1alpha1/namespaces/tenant/machines/worker-1" {
 			t.Errorf("path %s", r.URL.Path)
 		}
+		if r.Header.Get("Authorization") == "Bearer expired" {
+			w.WriteHeader(401)
+			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Unauthorized","code":401}`)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer rotated" {
 			w.WriteHeader(403)
-			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403,"message":"sensitive"}`)
+			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"sensitive","code":403,"message":"sensitive"}`)
 			return
 		}
 		fmt.Fprint(w, `{"apiVersion":"compute.ectobase.dev/v1alpha1","kind":"Machine","metadata":{"name":"worker-1","namespace":"tenant","labels":{"gardener.ectobase.dev/cluster":"shoot-uid","gardener.ectobase.dev/machine-uid":"original-uid","gardener.ectobase.dev/machine":"worker-1"}}}`)
@@ -376,6 +391,9 @@ func TestRealClientUsesCurrentSecretAndRedactsFailures(t *testing.T) {
 	if strings.Contains(err.Error(), "sensitive") {
 		t.Fatal("central response leaked into Machine status")
 	}
+	req.Secret.Data["token"] = []byte("expired")
+	_, err = d.GetMachineStatus(t.Context(), get)
+	wantCode(t, err, codes.Unauthenticated)
 	req.Secret.Data["token"] = []byte("rotated")
 	result, err := d.GetMachineStatus(t.Context(), get)
 	if err != nil || result.NodeName != "worker-1" {
@@ -404,17 +422,27 @@ func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","code":404,"reason":"NotFound"}`)
 			return
 		}
-		var raw map[string]any
+		var raw json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 			t.Error(err)
 			w.WriteHeader(400)
 			return
 		}
+		var kind metav1.TypeMeta
+		if err := json.Unmarshal(raw, &kind); err != nil {
+			t.Error(err)
+			return
+		}
 		mu.Lock()
-		objects = append(objects, raw["kind"].(string))
+		objects = append(objects, kind.Kind)
 		mu.Unlock()
 		if strings.Contains(r.URL.Path, "volumes") {
-			ref := raw["spec"].(map[string]any)["source"].(map[string]any)["image"].(map[string]any)["reference"].(string)
+			var volume storage.Volume
+			if err := json.Unmarshal(raw, &volume); err != nil || volume.Spec.Source == nil || volume.Spec.Source.Image == nil {
+				t.Error("volume must contain an image source")
+				return
+			}
+			ref := volume.Spec.Source.Image.Reference
 			if strings.Contains(ref, "/bootstrap@") {
 				if _, err := ocidisk.Resolve(ctx, ref, "", ocidisk.Options{Client: registry.Client(), Auth: &ocidisk.Auth{Username: "writer", Password: "password"}}); err != nil {
 					t.Error(err)
@@ -437,5 +465,144 @@ func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 	defer mu.Unlock()
 	if strings.Join(objects, ",") != "Volume,Volume,Machine" {
 		t.Errorf("created %v", objects)
+	}
+}
+
+func TestCentralCredentialsStayOnTheSelectedOrigin(t *testing.T) {
+	var received atomic.Bool
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Store(true)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer destination.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+	req := request()
+	req.Secret.Data["caBundle"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: origin.Certificate().Raw})
+	req.Secret.Data["endpoint"] = []byte(origin.URL)
+	_, err := driver.New().GetMachineStatus(t.Context(), &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
+	if err == nil || received.Load() {
+		t.Fatal("central client followed cross-origin redirect")
+	}
+}
+
+func TestOrphanCleanupSurvivesAReplacementWithTheSameName(t *testing.T) {
+	ctx := t.Context()
+	c := fake.NewSimpleClientset()
+	store := registry{}
+	d := driver.WithClients(c, store)
+	req := request()
+	created, err := d.CreateMachine(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machines := c.ComputeV1alpha1().Machines("tenant")
+	vm, err := machines.Get(ctx, "worker-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := machines.Delete(ctx, "worker-1", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	vm.Labels = nil
+	vm.UID = "replacement"
+	vm.ResourceVersion = ""
+	if _, err := machines.Create(ctx, vm, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	req.Machine.UID = ""
+	req.Machine.Spec.ProviderID = created.ProviderID
+	del := &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
+	if _, err := d.DeleteMachine(ctx, del); err == nil {
+		t.Fatal("deleted disks still attached to a replacement")
+	}
+	vm, err = machines.Get(ctx, "worker-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.Spec.Volumes = nil
+	if _, err := machines.Update(ctx, vm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DeleteMachine(ctx, del); err != nil {
+		t.Fatal(err)
+	}
+	if vm, err := machines.Get(ctx, "worker-1", metav1.GetOptions{}); err != nil || vm.UID != "replacement" {
+		t.Fatal("removed replacement")
+	}
+	disks, err := c.StorageV1alpha1().Volumes("tenant").List(ctx, metav1.ListOptions{})
+	if err != nil || len(disks.Items) != 0 || len(store) != 0 {
+		t.Fatal("old resources still present")
+	}
+}
+
+type unavailableStore struct{ registry }
+
+func (unavailableStore) Publish(context.Context, string, string, []byte) (string, error) {
+	return "", errors.New("registry unavailable")
+}
+
+func TestInterruptedProvisioningAlwaysHasADiscoverableRoot(t *testing.T) {
+	c := fake.NewSimpleClientset()
+	req := request()
+	d := driver.WithClients(c, unavailableStore{})
+	_, err := d.CreateMachine(t.Context(), req)
+	wantCode(t, err, codes.Unavailable)
+	list, err := d.ListMachines(t.Context(), &mcm.ListMachinesRequest{MachineClass: req.MachineClass, Secret: req.Secret})
+	if err != nil || len(list.MachineList) != 1 {
+		t.Fatal("orphan collector cannot discover partial provisioning")
+	}
+	if _, err := driver.WithClients(c, registry{}).CreateMachine(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	// An existing bootstrap Volume remains authoritative after a tag expires.
+	if err := c.ComputeV1alpha1().Machines("tenant").Delete(t.Context(), "worker-1", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateMachine(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlacementMustMatchReportedZone(t *testing.T) {
+	req := request()
+	req.MachineClass.ProviderSpec.Raw = bytes.Replace(req.MachineClass.ProviderSpec.Raw, []byte(`"zone":"zone-a"`), []byte(`"topology.kubernetes.io/zone":"other"`), 1)
+	_, err := driver.WithClients(fake.NewSimpleClientset(), registry{}).CreateMachine(t.Context(), req)
+	wantCode(t, err, codes.InvalidArgument)
+}
+
+func TestHeldVolumePreventsCompletion(t *testing.T) {
+	ctx := t.Context()
+	c := fake.NewSimpleClientset()
+	req := request()
+	d := driver.WithClients(c, registry{})
+	if _, err := d.CreateMachine(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	volumes := c.StorageV1alpha1().Volumes("tenant")
+	list, err := volumes.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &list.Items[0]
+	v.Status.Holder = &storage.VolumeHolder{Name: "worker-1", UID: "central-uid"}
+	if _, err := volumes.UpdateStatus(ctx, v, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	del := &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
+	_, err = d.DeleteMachine(ctx, del)
+	wantCode(t, err, codes.Unavailable)
+	v, err = volumes.Get(ctx, v.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Status.Holder = nil
+	if _, err := volumes.UpdateStatus(ctx, v, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DeleteMachine(ctx, del); err != nil {
+		t.Fatal(err)
 	}
 }

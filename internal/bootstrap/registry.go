@@ -21,16 +21,19 @@ import (
 	"oras.land/oras-go/v2/registry/remote/errcode"
 )
 
-type Store struct{ repo, anonymous *remote.Repository }
+type Store struct {
+	cluster         string
+	repo, anonymous *remote.Repository
+}
 
-func NewStore(repository, username, password string, client *http.Client) (*Store, error) {
+func NewStore(repository, username, password, cluster string, client *http.Client) (*Store, error) {
 	r, err := remote.NewRepository(repository)
-	if err != nil || r.Reference.Reference != "" || username == "" || password == "" {
+	if err != nil || r.Reference.Reference != "" || username == "" || password == "" || cluster == "" {
 		return nil, fmt.Errorf("require a bootstrap repository without tag or digest and credentials")
 	}
 	r.Client = &auth.Client{Client: client, Cache: auth.NewCache(), Credential: auth.StaticCredential(r.Reference.Host(), auth.Credential{Username: username, Password: password})}
 	anonymous := &remote.Repository{Reference: r.Reference, Client: &auth.Client{Client: client, Cache: auth.NewCache()}}
-	return &Store{repo: r, anonymous: anonymous}, nil
+	return &Store{cluster: cluster, repo: r, anonymous: anonymous}, nil
 }
 
 // Publish returns an immutable source reference that a central Volume can import.
@@ -64,7 +67,7 @@ func (s *Store) Publish(ctx context.Context, name, uid string, data []byte) (str
 	manifest, err := json.Marshal(oci.Manifest{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: oci.MediaTypeImageManifest,
 		ArtifactType: ocidisk.ArtifactType, Config: config, Layers: []oci.Descriptor{layer},
-		Annotations: map[string]string{ocidisk.AnnotationVirtualSize: strconv.Itoa(len(disk)), ownerName: name, ownerUID: uid},
+		Annotations: map[string]string{ocidisk.AnnotationVirtualSize: strconv.Itoa(len(disk)), ownerName: name, ownerUID: uid, ownerCluster: s.cluster},
 	})
 	if err != nil {
 		return "", err
@@ -77,8 +80,9 @@ func (s *Store) Publish(ctx context.Context, name, uid string, data []byte) (str
 }
 
 const (
-	ownerName = "gardener.ectobase.dev/machine"
-	ownerUID  = "gardener.ectobase.dev/uid"
+	ownerCluster = "gardener.ectobase.dev/cluster"
+	ownerName    = "gardener.ectobase.dev/machine"
+	ownerUID     = "gardener.ectobase.dev/uid"
 )
 
 // lookup verifies the manifest, not just the tag. A pre-existing tag must
@@ -100,7 +104,7 @@ func (s *Store) lookup(ctx context.Context, name, uid string) (*oci.Descriptor, 
 		return nil, err
 	}
 	var manifest oci.Manifest
-	if json.Unmarshal(raw, &manifest) != nil || manifest.ArtifactType != ocidisk.ArtifactType || manifest.Annotations[ownerName] != name || manifest.Annotations[ownerUID] != uid {
+	if json.Unmarshal(raw, &manifest) != nil || manifest.ArtifactType != ocidisk.ArtifactType || manifest.Annotations[ownerName] != name || manifest.Annotations[ownerUID] != uid || manifest.Annotations[ownerCluster] != s.cluster {
 		return nil, errors.New("bootstrap manifest ownership mismatch")
 	}
 	return &desc, nil

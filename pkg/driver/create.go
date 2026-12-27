@@ -5,9 +5,12 @@ package driver
 import (
 	"bytes"
 	"context"
+	"net/url"
+	"strings"
 
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
+	"github.com/ectobase/ectobase/pkg/ociref"
 	mcm "github.com/gardener/machine-controller-manager/pkg/util/provider/driver"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/codes"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/status"
@@ -31,14 +34,23 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	if err != nil {
 		return nil, err
 	}
-	store, err := d.repository(r.Secret)
+	creds, err := provider.Bootstrap(r.Secret)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	store, err := d.repository(creds, owner.cluster)
 	if err != nil {
 		return nil, err
 	}
 	ns, name, uid, s := scope.ns, owner.name, owner.uid, scope.spec
 	data := r.Secret.Data["userData"]
-	if len(data) == 0 || len(data) > 1<<20 || bytes.Contains(data, []byte("<<BOOTSTRAP_TOKEN>>")) || bytes.Contains(data, []byte("<<MACHINE_NAME>>")) {
+	if len(data) == 0 || len(data) > 1<<20 {
 		return nil, status.Error(codes.InvalidArgument, "require resolved userData up to 1 MiB")
+	}
+	for _, placeholder := range []string{"<<BOOTSTRAP_TOKEN>>", "<<MACHINE_NAME>>"} {
+		if bytes.Contains(data, []byte(placeholder)) || bytes.Contains(data, []byte(url.QueryEscape(placeholder))) {
+			return nil, status.Error(codes.InvalidArgument, "unresolved MCM userData placeholder")
+		}
 	}
 	meta := metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{
 		provider.MachineLabel: name, provider.UIDLabel: uid, provider.ClusterLabel: s.ClusterID, provider.ZoneLabel: s.Zone, provider.RegionLabel: s.Region,
@@ -50,58 +62,95 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 			ClassName: s.NetworkClass, Ref: &compute.TypedObjectReference{APIGroup: "evpn.ectobase.dev", Kind: "Network", Name: s.Network},
 		}}},
 	}}
-	rootSize, err := resource.ParseQuantity(s.RootSize)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid root size")
-	}
 	old, err := scope.client.ComputeV1alpha1().Machines(ns).Get(ctx, name, metav1.GetOptions{})
 	if err == nil && (!owner.owns(old.Labels) || old.DeletionTimestamp != nil) {
 		return nil, status.Error(codes.AlreadyExists, "incompatible central Machine")
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, status.Error(codes.Unavailable, "checking central Machine name")
+		return nil, centralError(err, "checking central Machine name")
 	}
-	ref, err := store.Publish(ctx, name, uid, r.Secret.Data["userData"])
+	// The root is our durable record before publishing any bootstrap credentials.
+	root := disk{role: "root", image: s.Image, pullSecret: s.ImagePullSecret, size: s.RootSize}
+	if err := scope.ensureVolume(ctx, owner, meta, root); err != nil {
+		return nil, err
+	}
+	ref, err := scope.bootstrapImage(ctx, owner, store, data, creds.Repository)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, "publishing config drive")
+		return nil, err
 	}
-	for _, disk := range []struct {
-		role, image, pullSecret string
-		size                    resource.Quantity
-	}{{"root", s.Image, s.ImagePullSecret, rootSize}, {"bootstrap", ref, string(r.Secret.Data["bootstrapPullSecret"]), resource.MustParse("2Mi")}} {
-		img := &storage.OCIImageSource{Reference: disk.image}
-		if disk.pullSecret != "" {
-			img.PullSecretRef = &storage.LocalObjectReference{Name: disk.pullSecret}
-		}
-		v := &storage.Volume{ObjectMeta: meta, Spec: storage.VolumeSpec{
-			VolumeClassRef: storage.LocalObjectReference{Name: s.VolumeClass}, Size: disk.size, Source: &storage.VolumeSource{Image: img},
-		}}
-		v.Name = owner.disk(disk.role)
-		if _, err := scope.client.StorageV1alpha1().Volumes(ns).Create(ctx, v, metav1.CreateOptions{}); err != nil {
-			if !apierrors.IsAlreadyExists(err) {
-				return nil, status.Error(codes.Unavailable, "creating "+disk.role+" Volume")
-			}
-			old, err := scope.client.StorageV1alpha1().Volumes(ns).Get(ctx, v.Name, metav1.GetOptions{})
-			if err != nil {
-				return nil, status.Error(codes.Unavailable, "reading Volume after create conflict")
-			}
-			if old.DeletionTimestamp != nil || !owner.owns(old.Labels) || old.Spec.VolumeClassRef != v.Spec.VolumeClassRef || old.Spec.Size.Cmp(v.Spec.Size) != 0 || !equality.Semantic.DeepEqual(old.Spec.Source, v.Spec.Source) {
-				return nil, status.Error(codes.AlreadyExists, "incompatible "+disk.role+" Volume")
-			}
-		}
-		vm.Spec.Volumes = append(vm.Spec.Volumes, compute.MachineVolume{Name: disk.role, VolumeRef: compute.LocalObjectReference{Name: v.Name}})
+	config := disk{role: "bootstrap", image: ref, pullSecret: creds.PullSecret, size: resource.MustParse("2Mi")}
+	if err := scope.ensureVolume(ctx, owner, meta, config); err != nil {
+		return nil, err
+	}
+	for _, role := range []string{"root", "bootstrap"} {
+		vm.Spec.Volumes = append(vm.Spec.Volumes, compute.MachineVolume{Name: role, VolumeRef: compute.LocalObjectReference{Name: owner.disk(role)}})
 	}
 	if _, err := scope.client.ComputeV1alpha1().Machines(ns).Create(ctx, vm, metav1.CreateOptions{}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
-			return nil, status.Error(codes.Unavailable, "creating central Machine")
+			return nil, centralError(err, "creating central Machine")
 		}
 		old, err := scope.client.ComputeV1alpha1().Machines(ns).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return nil, status.Error(codes.Unavailable, "reading Machine after create conflict")
+			return nil, centralError(err, "reading Machine after create conflict")
 		}
 		if old.DeletionTimestamp != nil || !owner.owns(old.Labels) || !equality.Semantic.DeepEqual(old.Spec, vm.Spec) {
 			return nil, status.Error(codes.AlreadyExists, "incompatible central Machine")
 		}
 	}
 	return &mcm.CreateMachineResponse{NodeName: name, ProviderID: provider.ID(ns, name, uid)}, nil
+}
+
+type disk struct {
+	role, image, pullSecret string
+	size                    resource.Quantity
+}
+
+func (s *scope) bootstrapImage(ctx context.Context, owner identity, store Bootstrap, data []byte, repo string) (string, error) {
+	v, err := s.client.StorageV1alpha1().Volumes(s.ns).Get(ctx, owner.disk("bootstrap"), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		ref, err := store.Publish(ctx, owner.name, owner.uid, data)
+		if err != nil {
+			return "", status.Error(codes.Unavailable, "publishing config drive to private registry")
+		}
+		return ref, nil
+	}
+	if err != nil {
+		return "", centralError(err, "checking bootstrap Volume")
+	}
+	if owner.owns(v.Labels) && v.Spec.Source != nil && v.Spec.Source.Image != nil {
+		ref := v.Spec.Source.Image.Reference
+		if _, err := ociref.Parse(ref); err == nil && strings.HasPrefix(ref, repo+"@sha256:") {
+			return ref, nil
+		}
+	}
+	return "", status.Error(codes.AlreadyExists, "incompatible bootstrap Volume")
+}
+
+func (s *scope) ensureVolume(ctx context.Context, owner identity, meta metav1.ObjectMeta, d disk) error {
+	img := &storage.OCIImageSource{Reference: d.image}
+	if d.pullSecret != "" {
+		img.PullSecretRef = &storage.LocalObjectReference{Name: d.pullSecret}
+	}
+	v := &storage.Volume{ObjectMeta: meta, Spec: storage.VolumeSpec{
+		VolumeClassRef: storage.LocalObjectReference{Name: s.spec.VolumeClass},
+		Size:           d.size, Source: &storage.VolumeSource{Image: img},
+	}}
+	v.Name = owner.disk(d.role)
+	volumes := s.client.StorageV1alpha1().Volumes(s.ns)
+	_, err := volumes.Create(ctx, v, metav1.CreateOptions{})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsAlreadyExists(err) {
+		return centralError(err, "creating "+d.role+" Volume")
+	}
+	old, err := volumes.Get(ctx, v.Name, metav1.GetOptions{})
+	if err != nil {
+		return centralError(err, "reading Volume after create conflict")
+	}
+	if old.DeletionTimestamp != nil || !owner.owns(old.Labels) || old.Spec.VolumeClassRef != v.Spec.VolumeClassRef ||
+		old.Spec.Size.Cmp(v.Spec.Size) != 0 || !equality.Semantic.DeepEqual(old.Spec.Source, v.Spec.Source) {
+		return status.Error(codes.AlreadyExists, "incompatible "+d.role+" Volume")
+	}
+	return nil
 }

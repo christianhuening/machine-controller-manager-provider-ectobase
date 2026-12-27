@@ -61,6 +61,9 @@ func (d *Driver) GetMachineStatus(ctx context.Context, r *mcm.GetMachineStatusRe
 		return nil, centralError(err, "reading central Machine")
 	}
 	if !owner.owns(vm.Labels) {
+		if r.Machine.DeletionTimestamp != nil {
+			return nil, status.Error(codes.NotFound, "no matching central Machine")
+		}
 		return nil, status.Error(codes.AlreadyExists, "central Machine belongs to another owner")
 	}
 	if vm.DeletionTimestamp != nil {
@@ -138,11 +141,11 @@ func (d *Driver) ListMachines(ctx context.Context, r *mcm.ListMachinesRequest) (
 	opts := metav1.ListOptions{LabelSelector: provider.ClusterLabel + "=" + scope.spec.ClusterID}
 	machines, err := scope.client.ComputeV1alpha1().Machines(scope.ns).List(ctx, opts)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, "listing central Machines")
+		return nil, centralError(err, "listing central Machines")
 	}
 	disks, err := scope.client.StorageV1alpha1().Volumes(scope.ns).List(ctx, opts)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, "listing central Volumes")
+		return nil, centralError(err, "listing central Volumes")
 	}
 	result := &mcm.ListMachinesResponse{MachineList: map[string]string{}}
 	add := func(labels map[string]string) {
@@ -195,5 +198,5 @@ func centralError(err error, operation string) error {
 	case apierrors.IsTooManyRequests(err):
 		code = codes.ResourceExhausted
 	}
-	return status.Error(code, operation+": "+string(apierrors.ReasonForError(err)))
+	return status.Error(code, operation)
 }

@@ -26,7 +26,7 @@ type Spec struct {
 	ClusterID       string            `json:"clusterID"`
 	MachineClass    string            `json:"machineClass"`
 	VolumeClass     string            `json:"volumeClass"`
-	RootSize        string            `json:"rootSize"`
+	RootSize        resource.Quantity `json:"rootSize"`
 	Image           string            `json:"image"`
 	ImagePullSecret string            `json:"imagePullSecret,omitempty"`
 	Network         string            `json:"network"`
@@ -52,6 +52,9 @@ func (s Spec) Validate() error {
 		}
 	}
 	for k, v := range s.CellSelector {
+		if (k == "topology.kubernetes.io/zone" && v != s.Zone) || (k == "topology.kubernetes.io/region" && v != s.Region) {
+			return errors.New("cell selector conflicts with node topology")
+		}
 		if len(validation.IsQualifiedName(k)) > 0 || len(validation.IsValidLabelValue(v)) > 0 {
 			return errors.New("invalid cell selector")
 		}
@@ -62,7 +65,7 @@ func (s Spec) Validate() error {
 	if s.ImagePullSecret != "" && len(validation.IsDNS1123Subdomain(s.ImagePullSecret)) > 0 {
 		return errors.New("invalid image pull secret name")
 	}
-	if size, err := resource.ParseQuantity(s.RootSize); err != nil || size.Sign() <= 0 {
+	if s.RootSize.Sign() <= 0 {
 		return errors.New("require a positive rootSize")
 	}
 	return nil

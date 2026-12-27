@@ -27,7 +27,7 @@ Keep the endpoint, namespace and repository stable for the lifetime of the Shoot
 
 ## Lifecycle and diagnosis
 
-The [class example](example/machineclass.yaml) shows the wire format for a single zone. The [design](docs/design.md) explains the identity and disk choices. The MCM name must be a DNS label of at most 63 bytes. `ectobase://<namespace>/<machine>/<original-uid>` is stable through seed migration. A VM has `root` first and a 2 MiB `bootstrap` Volume second. Both disks must fit the chosen VolumeClass. Config drives carry sensitive data in a raw ISO with the `config-2` label. The registry tag is `mcm-<original-uid>`. The Volume imports by digest. Retries reuse the original disk. Replace a worker if its bootstrap token expired before first boot.
+The [class example](example/machineclass.yaml) shows the wire format for a single zone. The [design](docs/design.md) explains the identity and disk choices. The MCM name must be a DNS label of at most 63 bytes. `ectobase://<namespace>/<machine>/<original-uid>` is stable through seed migration. A VM has `root` first and a 2 MiB `bootstrap` Volume second. Both disks must fit the chosen VolumeClass. Config drives carry sensitive data in a raw ISO with the `config-2` label. The registry tag is `mcm-<original-uid>`. The Volume imports by digest. Keep the manifest available through import. Retries reuse the original disk. Replace a worker if its bootstrap token expired before first boot.
 
 Inspect the seed Machine's last operation, then central in the tenant namespace. Do not dump Secrets or bootstrap contents.
 
@@ -39,7 +39,7 @@ kubectl --context central -n "$TENANT" get machines.compute.ectobase.dev,volumes
 
 - **No disks**. Check API permissions, CA certificates, private registry access, allowed hosts and free space in the sidecar's writable memory-backed `/tmp`. Allow at least 64 MiB for concurrent creates.
 - **Provisioning**. Check Volume conditions, disk size, pull Secret access and pool compatibility with the chosen cells. A Running VM with no Node points to guest bootstrap, hostname, or connectivity.
-- **Deleting**. The driver waits for central to release the VM, removes its registry manifest and then deletes its own disks. MCM also discovers disk-only attempts. Do not strip finalizers or edit identity labels. If creation stopped between the registry write and the first API write, or the Shoot was force-deleted, compare tags and managed resources with current MCM identities before manual cleanup. Apply registry retention and garbage collection to reclaim unreferenced blobs. See [native bootstrap follow-up](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/1).
+- **Deleting**. The driver waits for central to release the VM, removes its registry manifest and then deletes its own disks. MCM also discovers disk-only attempts. Do not strip finalizers or edit identity labels. After a force deletion, compare tags and managed resources with current MCM identities before manual cleanup. Apply registry retention and garbage collection to reclaim unreferenced blobs. See [native bootstrap follow-up](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/1).
 
 ## Development
 

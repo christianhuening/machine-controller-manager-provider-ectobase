@@ -4,32 +4,22 @@ package driver
 
 import (
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"net/http"
 	"time"
 
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/codes"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/status"
-	v1 "k8s.io/api/core/v1"
 
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/internal/bootstrap"
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
-func (d *Driver) repository(secret *v1.Secret) (Bootstrap, error) {
-	if err := provider.ValidateBootstrap(secret); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
+func (d *Driver) repository(creds *provider.BootstrapCredentials, cluster string) (Bootstrap, error) {
 	if d.store != nil {
 		return d.store, nil
 	}
-	data := secret.Data
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if ca := data["bootstrapCA"]; len(ca) > 0 {
-		cfg.RootCAs = x509.NewCertPool()
-		cfg.RootCAs.AppendCertsFromPEM(ca)
-	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: creds.Roots}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = cfg
 	transport.DisableKeepAlives = true
@@ -39,7 +29,7 @@ func (d *Driver) repository(secret *v1.Secret) (Bootstrap, error) {
 		}
 		return nil
 	}}
-	store, err := bootstrap.NewStore(string(data["bootstrapRepository"]), string(data["bootstrapUsername"]), string(data["bootstrapPassword"]), client)
+	store, err := bootstrap.NewStore(creds.Repository, creds.Username, creds.Password, cluster, client)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid bootstrap repository configuration")
 	}

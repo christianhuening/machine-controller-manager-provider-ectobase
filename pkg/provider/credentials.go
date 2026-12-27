@@ -5,6 +5,7 @@ package provider
 import (
 	"crypto/x509"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -34,24 +35,55 @@ func Central(secret *corev1.Secret) (*rest.Config, string, error) {
 	if len(ca) > 0 && !x509.NewCertPool().AppendCertsFromPEM(ca) {
 		return nil, "", errors.New("invalid central caBundle")
 	}
-	return &rest.Config{Host: endpoint.String(), BearerToken: string(data["token"]), TLSClientConfig: rest.TLSClientConfig{CAData: ca}, Timeout: 30 * time.Second}, ns, nil
+	return &rest.Config{
+		Host: endpoint.String(), BearerToken: string(data["token"]),
+		TLSClientConfig: rest.TLSClientConfig{CAData: ca}, Timeout: 30 * time.Second,
+		WrapTransport: func(next http.RoundTripper) http.RoundTripper {
+			return centralTransport{host: endpoint.Host, next: next}
+		},
+	}, ns, nil
 }
 
-func ValidateBootstrap(secret *corev1.Secret) error {
+// BootstrapCredentials holds validated settings for a private OCI repository.
+type BootstrapCredentials struct {
+	Repository, Username, Password, PullSecret string
+	Roots                                      *x509.CertPool
+}
+
+func Bootstrap(secret *corev1.Secret) (*BootstrapCredentials, error) {
 	if secret == nil {
-		return errors.New("missing bootstrap credentials")
+		return nil, errors.New("missing bootstrap credentials")
 	}
 	data := secret.Data
 	repo := string(data["bootstrapRepository"])
 	ref, err := ociref.Parse(repo + ":test")
 	if err != nil || ref.String() != repo+":test" || len(data["bootstrapUsername"]) == 0 || len(data["bootstrapPassword"]) == 0 {
-		return errors.New("require a fully qualified bootstrapRepository and bootstrapUsername and bootstrapPassword")
+		return nil, errors.New("require a fully qualified bootstrapRepository and bootstrapUsername and bootstrapPassword")
 	}
 	if len(validation.IsDNS1123Subdomain(string(data["bootstrapPullSecret"]))) != 0 {
-		return errors.New("require a bootstrapPullSecret in the tenant namespace")
+		return nil, errors.New("require a bootstrapPullSecret in the tenant namespace")
 	}
-	if ca := data["bootstrapCA"]; len(ca) > 0 && !x509.NewCertPool().AppendCertsFromPEM(ca) {
-		return errors.New("invalid bootstrapCA")
+	out := &BootstrapCredentials{
+		Repository: repo, Username: string(data["bootstrapUsername"]), Password: string(data["bootstrapPassword"]), PullSecret: string(data["bootstrapPullSecret"]),
 	}
-	return nil
+	if ca := data["bootstrapCA"]; len(ca) > 0 {
+		out.Roots = x509.NewCertPool()
+		if !out.Roots.AppendCertsFromPEM(ca) {
+			return nil, errors.New("invalid bootstrapCA")
+		}
+	}
+	return out, nil
+}
+
+// Client-go can reapply bearer credentials to redirected requests.
+type centralTransport struct {
+	host string
+	next http.RoundTripper
+}
+
+func (c centralTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "https" || req.URL.Host != c.host {
+		return nil, errors.New("central redirect refused")
+	}
+	return c.next.RoundTrip(req)
 }

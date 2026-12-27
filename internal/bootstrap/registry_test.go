@@ -29,7 +29,7 @@ func privateRegistry(t *testing.T) (*bootstrap.Store, ocidisk.Options) {
 		backend.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/bootstrap", "writer", "password", srv.Client())
+	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/bootstrap", "writer", "password", "shoot-a", srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,11 +104,30 @@ func TestCleanupRequiresOwnershipAndIsRepeatable(t *testing.T) {
 func TestPublicRegistryDoesNotReceiveBootstrap(t *testing.T) {
 	srv := httptest.NewTLSServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	defer srv.Close()
-	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/config", "writer", "password", srv.Client())
+	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/config", "writer", "password", "shoot-a", srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Publish(t.Context(), "worker-1", "first", []byte("token")); err == nil {
 		t.Fatal("registry allows anonymous reads")
+	}
+}
+
+func TestSiblingShootCannotDeleteBootstrap(t *testing.T) {
+	store, opts := privateRegistry(t)
+	ctx := t.Context()
+	ref, err := store.Publish(ctx, "worker", "uid", []byte("token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := bootstrap.NewStore(strings.Split(ref, "@")[0], "writer", "password", "shoot-b", opts.Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Delete(ctx, "worker", "uid"); err == nil {
+		t.Fatal("cross-shoot deletion")
+	}
+	if _, err := ocidisk.Resolve(ctx, ref, "", opts); err != nil {
+		t.Fatal(err)
 	}
 }
