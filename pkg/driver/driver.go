@@ -30,13 +30,14 @@ type Bootstrap interface {
 func New() mcm.Driver { return &Driver{} }
 
 type Driver struct {
-	client central.Interface
-	store  Bootstrap
+	client   central.Interface
+	store    Bootstrap
+	networks NetworkLookup
 }
 
-// WithClients binds the driver to a preconfigured central API and bootstrap repository.
-func WithClients(client central.Interface, store Bootstrap) *Driver {
-	return &Driver{client: client, store: store}
+// WithClients binds the driver to a preconfigured central API, EVPN reader and bootstrap repository.
+func WithClients(client central.Interface, networks NetworkLookup, store Bootstrap) *Driver {
+	return &Driver{client: client, networks: networks, store: store}
 }
 
 func (d *Driver) GetMachineStatus(ctx context.Context, r *mcm.GetMachineStatusRequest) (*mcm.GetMachineStatusResponse, error) {
@@ -71,9 +72,10 @@ func (d *Driver) GetMachineStatus(ctx context.Context, r *mcm.GetMachineStatusRe
 }
 
 type scope struct {
-	client central.Interface
-	spec   provider.Spec
-	ns     string
+	networks NetworkLookup
+	client   central.Interface
+	spec     provider.Spec
+	ns       string
 }
 
 func (d *Driver) scope(class *machine.MachineClass, secret *v1.Secret) (*scope, error) {
@@ -98,7 +100,14 @@ func (d *Driver) scope(class *machine.MachineClass, secret *v1.Secret) (*scope, 
 			return nil, status.Error(codes.InvalidArgument, "invalid central client settings")
 		}
 	}
-	return &scope{client: client, spec: spec, ns: ns}, nil
+	networks := d.networks
+	if networks == nil {
+		networks, err = networkReader(config)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &scope{client: client, networks: networks, spec: spec, ns: ns}, nil
 }
 
 // MCM's orphan collector supplies only the provider ID. A restored seed

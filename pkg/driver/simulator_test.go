@@ -3,6 +3,7 @@
 package driver_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -14,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	"github.com/ectobase/ectobase/client-go/clientset/versioned"
+	"github.com/ectobase/ectobase/pkg/ocidisk"
 	"github.com/ectobase/ectobase/pkg/sim"
 	mcm "github.com/gardener/machine-controller-manager/pkg/util/provider/driver"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/codes"
@@ -24,12 +28,14 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/driver"
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
@@ -76,13 +82,17 @@ func TestCentralSimulator(t *testing.T) {
 	req.Secret.Data["endpoint"] = []byte(cfg.Host)
 	req.Secret.Data["caBundle"] = cfg.CAData
 	req.Secret.Data["token"] = []byte(tenantToken(t, cfg))
+	addRegistryReaders(t, cfg, strings.TrimPrefix(registry.URL, "https://"))
 	var spec provider.Spec
 	if err := json.Unmarshal(req.MachineClass.ProviderSpec.Raw, &spec); err != nil {
 		t.Fatal(err)
 	}
-	spec.VolumeClass = "standard"
-	spec.NetworkClass = "standard"
-	spec.CellSelector = map[string]string{"cell": "cell-1"}
+	spec.VolumeClass = sim.VolumeClass
+	spec.MachineClass = sim.MachineClass
+	networkClient, network := installNetwork(t, cfg)
+	spec.NetworkClass = sim.NetworkClass
+	spec.NetworkUID = string(network.UID)
+	spec.CellSelector = map[string]string{"cell": env.Cells()[0].Name()}
 	req.MachineClass.ProviderSpec.Raw, err = json.Marshal(spec)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +114,39 @@ func TestCentralSimulator(t *testing.T) {
 	if err != nil || len(vm.Spec.Volumes) != 2 || vm.UID == "" {
 		t.Fatalf("expected admitted two-disk Machine: %v", err)
 	}
+	if err := wait.PollUntilContextTimeout(ctx, time.Second, time.Minute, true, func(ctx context.Context) (bool, error) {
+		next, err := c.ComputeV1alpha1().Machines("tenant-a").Get(ctx, req.Machine.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		vm = next
+		return vm.Status.State == compute.MachineStateRunning && vm.Status.Host != "", nil
+	}); err != nil {
+		t.Fatalf("expected a running simulated machine, got %q: %v", vm.Status.State, err)
+	}
+	// Check the actual reference carried by Central with the read-only reader.
+	// The simulated storage backend itself models the wait without downloading.
+	config, err := c.StorageV1alpha1().Volumes("tenant-a").Get(ctx, vm.Spec.Volumes[1].VolumeRef.Name, metav1.GetOptions{})
+	if err != nil || config.Spec.Source == nil || config.Spec.Source.Image == nil || config.Status.Holder == nil {
+		t.Fatalf("bootstrap not held: %v", err)
+	}
+	art, err := ocidisk.Resolve(ctx, config.Spec.Source.Image.Reference, "", ocidisk.Options{Client: registry.Client(), Auth: &ocidisk.Auth{Username: "reader", Password: "pull-only"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err := art.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err := io.ReadAll(disk)
+	disk.Close()
+	if err != nil || !bytes.Contains(contents, req.Secret.Data["userData"]) {
+		t.Fatal("missing bootstrap data at Central's immutable disk reference")
+	}
+	list, err := d.ListMachines(ctx, &mcm.ListMachinesRequest{MachineClass: req.MachineClass, Secret: req.Secret})
+	if err != nil || len(list.MachineList) != 1 || list.MachineList[state.ProviderID] != vm.Name {
+		t.Fatalf("running machine not discoverable: %v", err)
+	}
 	// Exercise the real DeleteOptions precondition with a stale incarnation.
 	stale := types.UID("stale")
 	if err := c.ComputeV1alpha1().Machines("tenant-a").Delete(ctx, vm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &stale}}); !apierrors.IsConflict(err) {
@@ -111,6 +154,10 @@ func TestCentralSimulator(t *testing.T) {
 	}
 	if err := c.ComputeV1alpha1().Machines("tenant-a").Delete(ctx, vm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: new("0")}}); !apierrors.IsConflict(err) {
 		t.Fatalf("expected resource version conflict, got %v", err)
+	}
+	// Even if the network is lost, the driver must permit cleanup.
+	if err := networkClient.Delete(ctx, network); err != nil {
+		t.Fatal(err)
 	}
 	req.Machine.Spec.ProviderID = state.ProviderID
 	req.Machine.UID = ""
@@ -124,7 +171,7 @@ func TestCentralSimulator(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	list, err := d.ListMachines(ctx, &mcm.ListMachinesRequest{MachineClass: req.MachineClass, Secret: req.Secret})
+	list, err = d.ListMachines(ctx, &mcm.ListMachinesRequest{MachineClass: req.MachineClass, Secret: req.Secret})
 	if err != nil || len(list.MachineList) > 0 {
 		t.Errorf("cleanup failed: %v", err)
 	}
@@ -187,4 +234,49 @@ func tenantToken(t *testing.T, cfg *rest.Config) string {
 		t.Fatal(err)
 	}
 	return token.Status.Token
+}
+
+// installNetwork uses the provider CRD. The host simulator has no EVPN
+// controller, so the test supplies the status that authorizes attachments.
+func installNetwork(t *testing.T, cfg *rest.Config) (client.Client, *evpn.Network) {
+	t.Helper()
+	path := filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networks.yaml")
+	if _, err := envtest.InstallCRDs(cfg, envtest.CRDInstallOptions{Paths: []string{path}, ErrorIfPathMissing: true}); err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	if err := evpn.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &evpn.Network{ObjectMeta: metav1.ObjectMeta{Name: "blue", Namespace: "tenant-a"}, Spec: evpn.NetworkSpec{CIDR: "10.12.0.0/24"}}
+	if err := c.Create(t.Context(), n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status = evpn.NetworkStatus{VNI: 7, MTU: 1400, Conditions: []metav1.Condition{{Type: evpn.ConditionReady, Status: metav1.ConditionTrue, Reason: "Allocated", LastTransitionTime: metav1.Now()}}}
+	if err := c.Status().Update(t.Context(), n); err != nil {
+		t.Fatal(err)
+	}
+	return c, n
+}
+
+func addRegistryReaders(t *testing.T, cfg *rest.Config, registryHost string) {
+	t.Helper()
+	api, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, host := range map[string]string{"images": "registry.example.org", "bootstrap-reader": registryHost} {
+		data, err := json.Marshal(map[string]any{"auths": map[string]any{host: map[string]string{"username": "reader", "password": "pull-only"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "tenant-a"}, Type: core.SecretTypeDockerConfigJson, Data: map[string][]byte{core.DockerConfigJsonKey: data}}
+		if _, err := api.CoreV1().Secrets("tenant-a").Create(t.Context(), secret, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

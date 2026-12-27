@@ -25,6 +25,7 @@ providerSpec:
   imagePullSecret: images
   networkClass: evpn
   network: workers
+  networkUID: 9ea40d7b-d8bb-4a81-ac65-940fb366c0c6
   region: lab
   zone: lab-a
   cellSelector:

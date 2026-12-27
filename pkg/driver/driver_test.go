@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/client-go/clientset/versioned/fake"
@@ -41,7 +42,7 @@ func request() *mcm.CreateMachineRequest {
 	return &mcm.CreateMachineRequest{
 		Machine: &machine.Machine{ObjectMeta: metav1.ObjectMeta{Name: "worker-1", Namespace: "shoot--foo--bar", UID: "original-uid"}},
 		MachineClass: &machine.MachineClass{ObjectMeta: metav1.ObjectMeta{Name: "pool-z1-abcd", Namespace: "shoot--foo--bar"}, Provider: "ectobase", ProviderSpec: runtime.RawExtension{Raw: []byte(`{
- "clusterID":"shoot-uid","machineClass":"small","network":"blue","networkClass":"evpn","cellSelector":{"zone":"zone-a"},
+ "clusterID":"shoot-uid","machineClass":"small","network":"blue","networkUID":"network-uid","networkClass":"evpn","cellSelector":{"zone":"zone-a"},
  "image":"registry.example.org/images/linux:1.0","imagePullSecret":"images","volumeClass":"ceph","rootSize":"20Gi",
  "region":"local","zone":"zone-a"}`)}},
 		Secret: &v1.Secret{Data: map[string][]byte{
@@ -62,7 +63,7 @@ func wantCode(t *testing.T, err error, want codes.Code) {
 
 func TestGetMachineStatusConfirmsAbsence(t *testing.T) {
 	c := fake.NewSimpleClientset()
-	d := driver.WithClients(c, nil)
+	d := driver.WithClients(c, availableNetwork, nil)
 	req := request()
 	_, err := d.GetMachineStatus(context.Background(), &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
 	wantCode(t, err, codes.NotFound)
@@ -82,7 +83,7 @@ func (s registry) Delete(_ context.Context, owner provider.Identity, source stri
 func TestCreateBootsFromRootWithPrivateConfigDrive(t *testing.T) {
 	c := fake.NewSimpleClientset()
 	store := registry{}
-	d := driver.WithClients(c, store)
+	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
 	ctx := t.Context()
 	result, err := d.CreateMachine(ctx, req)
@@ -133,7 +134,7 @@ func TestCreateResumesAfterDiskCreationAndLostReply(t *testing.T) {
 	ctx := t.Context()
 	c := fake.NewSimpleClientset()
 	req := request()
-	d := driver.WithClients(c, registry{})
+	d := driver.WithClients(c, availableNetwork, registry{})
 	var first = true
 	c.PrependReactor("create", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
 		if first {
@@ -186,7 +187,7 @@ func TestInvalidInputNeverCreatesInfrastructure(t *testing.T) {
 			store := registry{}
 			req := request()
 			test.change(req)
-			_, err := driver.WithClients(c, store).CreateMachine(t.Context(), req)
+			_, err := driver.WithClients(c, availableNetwork, store).CreateMachine(t.Context(), req)
 			wantCode(t, err, codes.InvalidArgument)
 			if strings.Contains(err.Error(), "sensitive") || len(store) != 0 || len(c.Actions()) != 0 {
 				t.Fatal("secret disclosure or central side effects")
@@ -198,7 +199,7 @@ func TestInvalidInputNeverCreatesInfrastructure(t *testing.T) {
 func TestStatusUsesOriginalIdentityAcrossSeedRestoreButRejectsCollisions(t *testing.T) {
 	ctx := t.Context()
 	c := fake.NewSimpleClientset()
-	d := driver.WithClients(c, registry{})
+	d := driver.WithClients(c, availableNetwork, registry{})
 	req := request()
 	created, err := d.CreateMachine(ctx, req)
 	if err != nil {
@@ -224,7 +225,7 @@ func TestStatusUsesOriginalIdentityAcrossSeedRestoreButRejectsCollisions(t *test
 func TestOrphanListKeepsDiskOnlyAttemptsVisibleAndFiltersOtherShoots(t *testing.T) {
 	c := fake.NewSimpleClientset()
 	ctx := t.Context()
-	d := driver.WithClients(c, registry{})
+	d := driver.WithClients(c, availableNetwork, registry{})
 	req := request()
 	created, err := d.CreateMachine(ctx, req)
 	if err != nil {
@@ -254,7 +255,7 @@ func TestOrphanDeletionWaitsForReleaseAndUsesUIDPreconditions(t *testing.T) {
 	ctx := t.Context()
 	c := fake.NewSimpleClientset()
 	store := registry{}
-	d := driver.WithClients(c, store)
+	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
 	created, err := d.CreateMachine(ctx, req)
 	if err != nil {
@@ -309,7 +310,7 @@ func TestAFullLengthMachineNameProducesValidDiskNames(t *testing.T) {
 	c := fake.NewSimpleClientset()
 	req := request()
 	req.Machine.Name = strings.Repeat("x", 63)
-	d := driver.WithClients(c, registry{})
+	d := driver.WithClients(c, availableNetwork, registry{})
 	if _, err := d.CreateMachine(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +335,7 @@ func TestAFullLengthMachineNameProducesValidDiskNames(t *testing.T) {
 func TestNameCollisionCannotAdoptDeleteOrProvision(t *testing.T) {
 	c := fake.NewSimpleClientset(&compute.Machine{ObjectMeta: metav1.ObjectMeta{Name: "worker-1", Namespace: "tenant", UID: "foreign"}})
 	store := registry{}
-	d := driver.WithClients(c, store)
+	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
 	_, err := d.CreateMachine(t.Context(), req)
 	wantCode(t, err, codes.AlreadyExists)
@@ -357,7 +358,7 @@ func TestNameCollisionCannotAdoptDeleteOrProvision(t *testing.T) {
 }
 
 func TestMCMOptionalOperationsDoNotBlockDrain(t *testing.T) {
-	var d mcm.Driver = driver.WithClients(fake.NewSimpleClientset(), registry{})
+	var d mcm.Driver = driver.WithClients(fake.NewSimpleClientset(), availableNetwork, registry{})
 	_, err := d.InitializeMachine(t.Context(), &mcm.InitializeMachineRequest{})
 	wantCode(t, err, codes.Unimplemented)
 	resp, err := d.GetVolumeIDs(t.Context(), &mcm.GetVolumeIDsRequest{PVSpecs: []*v1.PersistentVolumeSpec{{PersistentVolumeSource: v1.PersistentVolumeSource{CSI: &v1.CSIPersistentVolumeSource{Driver: "other.example", VolumeHandle: "foreign"}}}}})
@@ -412,6 +413,15 @@ func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 	var objects []string
 	central := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/apis/evpn.ectobase.dev/v1alpha1/namespaces/tenant/networks/blue" {
+			n, _ := availableNetwork(r.Context(), "tenant", "blue")
+			n.APIVersion = evpn.GroupVersion.String()
+			n.Kind = "Network"
+			if err := json.NewEncoder(w).Encode(n); err != nil {
+				t.Error(err)
+			}
+			return
+		}
 		if r.Method == http.MethodGet {
 			w.WriteHeader(404)
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","code":404,"reason":"NotFound"}`)
@@ -439,7 +449,7 @@ func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 			}
 			ref := volume.Spec.Source.Image.Reference
 			if strings.Contains(ref, "/bootstrap@") {
-				if _, err := ocidisk.Resolve(ctx, ref, "", ocidisk.Options{Client: registry.Client(), Auth: &ocidisk.Auth{Username: "writer", Password: "password"}}); err != nil {
+				if _, err := ocidisk.Resolve(ctx, ref, "", ocidisk.Options{Client: registry.Client(), Auth: &ocidisk.Auth{Username: "reader", Password: "pull-only"}}); err != nil {
 					t.Error(err)
 				}
 			}
@@ -487,7 +497,7 @@ func TestOrphanCleanupSurvivesAReplacementWithTheSameName(t *testing.T) {
 	ctx := t.Context()
 	c := fake.NewSimpleClientset()
 	store := registry{}
-	d := driver.WithClients(c, store)
+	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
 	created, err := d.CreateMachine(ctx, req)
 	if err != nil {
@@ -542,14 +552,14 @@ func (unavailableStore) Publish(context.Context, provider.Identity, []byte) (str
 func TestInterruptedProvisioningAlwaysHasADiscoverableRoot(t *testing.T) {
 	c := fake.NewSimpleClientset()
 	req := request()
-	d := driver.WithClients(c, unavailableStore{})
+	d := driver.WithClients(c, availableNetwork, unavailableStore{})
 	_, err := d.CreateMachine(t.Context(), req)
 	wantCode(t, err, codes.Unavailable)
 	list, err := d.ListMachines(t.Context(), &mcm.ListMachinesRequest{MachineClass: req.MachineClass, Secret: req.Secret})
 	if err != nil || len(list.MachineList) != 1 {
 		t.Fatal("orphan collector cannot discover partial provisioning")
 	}
-	if _, err := driver.WithClients(c, registry{}).CreateMachine(t.Context(), req); err != nil {
+	if _, err := driver.WithClients(c, availableNetwork, registry{}).CreateMachine(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
 	// An existing bootstrap Volume remains authoritative after a tag expires.
@@ -564,7 +574,7 @@ func TestInterruptedProvisioningAlwaysHasADiscoverableRoot(t *testing.T) {
 func TestPlacementMustMatchReportedZone(t *testing.T) {
 	req := request()
 	req.MachineClass.ProviderSpec.Raw = bytes.Replace(req.MachineClass.ProviderSpec.Raw, []byte(`"zone":"zone-a"`), []byte(`"topology.kubernetes.io/zone":"other"`), 1)
-	_, err := driver.WithClients(fake.NewSimpleClientset(), registry{}).CreateMachine(t.Context(), req)
+	_, err := driver.WithClients(fake.NewSimpleClientset(), availableNetwork, registry{}).CreateMachine(t.Context(), req)
 	wantCode(t, err, codes.InvalidArgument)
 }
 
@@ -572,7 +582,7 @@ func TestHeldVolumePreventsCompletion(t *testing.T) {
 	ctx := t.Context()
 	c := fake.NewSimpleClientset()
 	req := request()
-	d := driver.WithClients(c, registry{})
+	d := driver.WithClients(c, availableNetwork, registry{})
 	if _, err := d.CreateMachine(ctx, req); err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +616,9 @@ func privateRegistry(t *testing.T) *httptest.Server {
 	t.Helper()
 	handler := registryserver.New(registryserver.Logger(log.New(io.Discard, "", 0)))
 	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if user, password, ok := r.BasicAuth(); !ok || user != "writer" || password != "password" {
+		user, password, ok := r.BasicAuth()
+		reader := user == "reader" && password == "pull-only" && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+		if !ok || !reader && (user != "writer" || password != "password") {
 			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -615,4 +627,83 @@ func privateRegistry(t *testing.T) *httptest.Server {
 	}))
 	t.Cleanup(registry.Close)
 	return registry
+}
+
+func TestClassWithoutPinnedNetworkCannotCreate(t *testing.T) {
+	c := fake.NewSimpleClientset()
+	req := request()
+	req.MachineClass.ProviderSpec.Raw = bytes.ReplaceAll(req.MachineClass.ProviderSpec.Raw, []byte(`"networkUID":"network-uid",`), nil)
+	_, err := driver.WithClients(c, availableNetwork, registry{}).CreateMachine(t.Context(), req)
+	wantCode(t, err, codes.InvalidArgument)
+	if len(c.Actions()) > 0 {
+		t.Fatal("touched Central before validating network identity")
+	}
+}
+
+func availableNetwork(_ context.Context, ns, name string) (*evpn.Network, error) {
+	return &evpn.Network{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: "network-uid"},
+		Status: evpn.NetworkStatus{VNI: 7, MTU: 1400, Conditions: []metav1.Condition{{Type: evpn.ConditionReady, Status: metav1.ConditionTrue}}}}, nil
+}
+
+func TestCreateRequiresTheOriginalNetworkAtBothWrites(t *testing.T) {
+	for _, scenario := range []string{"replaced", "missing", "deleting", "no-vni", "no-mtu", "unready", "replaced-after-import"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := fake.NewSimpleClientset()
+			store := registry{}
+			calls := 0
+			get := func(ctx context.Context, ns, name string) (*evpn.Network, error) {
+				calls++
+				n, _ := availableNetwork(ctx, ns, name)
+				if ns != "tenant" || name != "blue" {
+					t.Fatalf("read different network %s/%s", ns, name)
+				}
+				switch scenario {
+				case "missing":
+					return nil, apierrors.NewNotFound(evpn.GroupVersion.WithResource("networks").GroupResource(), name)
+				case "replaced":
+					n.UID = "successor"
+				case "replaced-after-import":
+					if calls > 1 {
+						n.UID = "successor"
+					}
+				case "deleting":
+					n.DeletionTimestamp = new(metav1.Now())
+				case "no-vni":
+					n.Status.VNI = 0
+				case "no-mtu":
+					n.Status.MTU = 0
+				case "unready":
+					n.Status.Conditions = nil
+				}
+				return n, nil
+			}
+			d := driver.WithClients(c, get, store)
+			req := request()
+			_, err := d.CreateMachine(t.Context(), req)
+			if err == nil {
+				t.Fatal("created a worker on a different or unusable network")
+			}
+			vms, err := c.ComputeV1alpha1().Machines("tenant").List(t.Context(), metav1.ListOptions{})
+			if err != nil || len(vms.Items) != 0 {
+				t.Fatal("unexpected machine")
+			}
+			disks, err := c.StorageV1alpha1().Volumes("tenant").List(t.Context(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "replaced-after-import" {
+				if len(disks.Items) != 0 || len(store) != 0 {
+					t.Fatal("created disks on a failed preflight")
+				}
+				return
+			}
+			if len(disks.Items) != 2 || len(store) != 1 {
+				t.Fatal("missing post-import race")
+			}
+			_, err = d.DeleteMachine(t.Context(), &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
+			if err != nil || len(store) != 0 {
+				t.Fatalf("replacement blocked cleanup: %v", err)
+			}
+		})
+	}
 }

@@ -6,9 +6,9 @@ The provider runs beside Gardener's machine-controller-manager (MCM). It talks t
 
 1. Read the MachineClass and merged Secret. Validate tenant, image, placement, disk size and the TLS credentials before creating anything. Keep credentials and user data out of provider specs and errors.
 2. Use the seed Machine's original UID to distinguish attempts on the same name. Preserve it in the provider ID so restored Machines and MCM's orphan collector can act without the original Kubernetes object.
-3. Create a persistent root Volume from the selected OCI image and a private bootstrap Volume. Attach both to one central Machine, root first. Report the MCM name as the node name. MCM waits for the node to join.
+3. Create a persistent root Volume from the selected OCI image and a private bootstrap Volume. Check the tenant Network UID, VNI, MTU and readiness before provisioning and again after preparing disks. Attach both disks to one central Machine, root first. Report the MCM name as the node name. MCM waits for the node to join.
 4. Retry after any partial write. Require ownership by the same Shoot and machine identity before reusing or deleting an object. List only this Shoot's managed machines.
-5. On deletion wait for the central Machine to disappear before deleting its disks. Wait for storage cleanup. Use Kubernetes UID preconditions so that a replacement is safe even if a read races a delete.
+5. On deletion wait for the central Machine to disappear before deleting its disks. Verify removal of the bootstrap tag and the digest from the Volume source. Wait for storage cleanup. Use Kubernetes UID preconditions so that a replacement is safe even if a read races a delete.
 
 ## Why a second disk
 

@@ -37,8 +37,10 @@ github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkp
 github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
 github.com/ectobase/ectobase v0.0.0-20261227211157-759b039112af h1:6h7UD/jgHGFRX/dEnij9+NW2BPjKOiTVpWIop7QnKt4=
 github.com/ectobase/ectobase v0.0.0-20261227211157-759b039112af/go.mod h1:AKL12OUE934bwg0I1BlrH6P2RthhqhD6KaAeGnugtBk=
-github.com/ectobase/ectobase/eri v0.0.0-20261227110428-f342e27ffd8a h1:jizLClvo3R+jDm1F82gxBECEVWV0KfIuYB/kmbeOY94=
-github.com/ectobase/ectobase/eri v0.0.0-20261227110428-f342e27ffd8a/go.mod h1:rocYYLAGlrqIr+CnRy1ZNp7rF3hM46RbjuMTWd8LnFU=
+github.com/ectobase/ectobase-provider-evpn v0.0.0-20261227193101-85ba538c0f3a h1:+VVnXu0708Uhaxg7TBAuUV0TEeWkQKMaormkByUwD7w=
+github.com/ectobase/ectobase-provider-evpn v0.0.0-20261227193101-85ba538c0f3a/go.mod h1:D0PrumVecwhG70vq4R3w9VMCRVxJTYICXOGlX3oKM8s=
+github.com/ectobase/ectobase/eri v0.0.0-20261227191345-5296fcdd3893 h1:KIfmlFfH1rj4yXfUSFpXoEr33mhMvM8ex7je7H0gsYw=
+github.com/ectobase/ectobase/eri v0.0.0-20261227191345-5296fcdd3893/go.mod h1:rocYYLAGlrqIr+CnRy1ZNp7rF3hM46RbjuMTWd8LnFU=
 github.com/elliotwutingfeng/asciiset v0.0.0-20260129054604-cfde2086bc57 h1:x5yxNrq8XffV/OoNUeFPM6hxHVi5OTspSTBxr/9pemg=
 github.com/elliotwutingfeng/asciiset v0.0.0-20260129054604-cfde2086bc57/go.mod h1:GLo/8fDswSAniFG+BFIaiSPcK610jyzgEhWYPQwuQdw=
 github.com/emicklei/go-restful/v3 v3.13.0 h1:C4Bl2xDndpU6nJ4bc1jXd+uTmYPVUwkD6bFY/oTyCes=

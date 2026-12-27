@@ -18,6 +18,7 @@ check:
 simulator:
 	test -x "$$ECTOBASE_SIM_BINARY"
 	test -x "$$ECTOBASE_SIM_KUBERNETES_BINARIES/kube-controller-manager"
+	EVPN_DIR="$$(go list -m -f '{{.Dir}}' github.com/ectobase/ectobase-provider-evpn)" \
 	go test -timeout=5m -count=1 -v -run '^TestCentralSimulator$$' ./pkg/driver
 
 image:

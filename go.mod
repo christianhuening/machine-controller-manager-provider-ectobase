@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/diskfs/go-diskfs v1.9.6
 	github.com/ectobase/ectobase v0.0.0-20261227211157-759b039112af
+	github.com/ectobase/ectobase-provider-evpn v0.0.0-20261227193101-85ba538c0f3a
 	github.com/gardener/machine-controller-manager v0.63.1
 	github.com/google/go-containerregistry v0.22.1
 	github.com/opencontainers/image-spec v1.1.1
@@ -31,7 +32,7 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/distribution/reference v0.6.0 // indirect
 	github.com/djherbis/times v1.6.0 // indirect
-	github.com/ectobase/ectobase/eri v0.0.0-20261227110428-f342e27ffd8a // indirect
+	github.com/ectobase/ectobase/eri v0.0.0-20261227191345-5296fcdd3893 // indirect
 	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect

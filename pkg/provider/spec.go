@@ -30,6 +30,7 @@ type Spec struct {
 	Image           string            `json:"image"`
 	ImagePullSecret string            `json:"imagePullSecret,omitempty"`
 	Network         string            `json:"network"`
+	NetworkUID      string            `json:"networkUID"`
 	NetworkClass    string            `json:"networkClass"`
 	Region          string            `json:"region"`
 	Zone            string            `json:"zone"`
@@ -46,7 +47,7 @@ func (s Spec) Validate() error {
 			return fmt.Errorf("%s must be a DNS label", key)
 		}
 	}
-	for key, value := range map[string]string{"clusterID": s.ClusterID, "zone": s.Zone, "region": s.Region} {
+	for key, value := range map[string]string{"networkUID": s.NetworkUID, "clusterID": s.ClusterID, "zone": s.Zone, "region": s.Region} {
 		if value == "" || len(validation.IsValidLabelValue(value)) > 0 {
 			return fmt.Errorf("%s must be a non-empty label value", key)
 		}

@@ -69,6 +69,9 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, centralError(err, "checking central Machine name")
 	}
+	if err := scope.checkNetwork(ctx); err != nil {
+		return nil, err
+	}
 	// The root is our durable record before publishing any bootstrap credentials.
 	root := disk{role: "root", image: s.Image, pullSecret: s.ImagePullSecret, size: s.RootSize}
 	if err := scope.ensureVolume(ctx, owner, meta, root); err != nil {
@@ -90,6 +93,11 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	}
 	for _, role := range []string{"root", "bootstrap"} {
 		vm.Spec.Volumes = append(vm.Spec.Volumes, compute.MachineVolume{Name: role, VolumeRef: compute.LocalObjectReference{Name: owner.VolumeName(role)}})
+	}
+	// Uploads can take time. Central's attachment references carry only a
+	// name, so verify the incarnation again immediately before requesting a VM.
+	if err := scope.checkNetwork(ctx); err != nil {
+		return nil, err
 	}
 	if _, err := scope.client.ComputeV1alpha1().Machines(ns).Create(ctx, vm, metav1.CreateOptions{}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
