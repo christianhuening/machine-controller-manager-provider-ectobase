@@ -30,6 +30,10 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	if err != nil {
 		return nil, err
 	}
+	// Check only at creation so an older class can still be cleaned up.
+	if len(scope.spec.CellSelector) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "require a non-empty cellSelector for the advertised zone")
+	}
 	owner, err := scope.identity(r.Machine)
 	if err != nil {
 		return nil, err

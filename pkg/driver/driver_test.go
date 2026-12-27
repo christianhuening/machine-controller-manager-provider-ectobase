@@ -172,6 +172,12 @@ func TestInvalidInputNeverCreatesInfrastructure(t *testing.T) {
 		{"large bootstrap", func(r *mcm.CreateMachineRequest) { r.Secret.Data["userData"] = make([]byte, 1<<20+1) }},
 		{"missing pull secret", func(r *mcm.CreateMachineRequest) { delete(r.Secret.Data, "bootstrapPullSecret") }},
 		{"invalid namespace", func(r *mcm.CreateMachineRequest) { r.Secret.Data["namespace"] = []byte("../other") }},
+		{"missing cell selector", func(r *mcm.CreateMachineRequest) {
+			r.MachineClass.ProviderSpec.Raw = bytes.Replace(r.MachineClass.ProviderSpec.Raw, []byte(`"cellSelector":{"zone":"zone-a"},`), nil, 1)
+		}},
+		{"empty cell selector", func(r *mcm.CreateMachineRequest) {
+			r.MachineClass.ProviderSpec.Raw = bytes.Replace(r.MachineClass.ProviderSpec.Raw, []byte(`{"zone":"zone-a"}`), []byte("{}"), 1)
+		}},
 		{"unknown field", func(r *mcm.CreateMachineRequest) {
 			r.MachineClass.ProviderSpec.Raw = bytes.Replace(r.MachineClass.ProviderSpec.Raw, []byte(`"rootSize"`), []byte(`"unknown":true,"rootSize"`), 1)
 		}},
@@ -547,6 +553,52 @@ type unavailableStore struct{ registry }
 
 func (unavailableStore) Publish(context.Context, provider.Identity, []byte) (string, error) {
 	return "", errors.New("registry unavailable")
+}
+
+func (unavailableStore) Delete(context.Context, provider.Identity, string) error {
+	return errors.New("registry unavailable")
+}
+
+func TestRegistryFailureKeepsOrphanDiscoverableUntilCleanup(t *testing.T) {
+	ctx := t.Context()
+	c := fake.NewSimpleClientset()
+	store := registry{}
+	d := driver.WithClients(c, availableNetwork, store)
+	req := request()
+	created, err := d.CreateMachine(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Older hand-written classes can lack a selector. Creation now requires
+	// one, but recovery must still find and remove their resources.
+	req.MachineClass.ProviderSpec.Raw = bytes.Replace(req.MachineClass.ProviderSpec.Raw, []byte(`"cellSelector":{"zone":"zone-a"},`), nil, 1)
+	req.Machine.Spec.ProviderID = created.ProviderID
+	req.Machine.UID = ""
+	if _, err := d.GetMachineStatus(ctx, &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}); err != nil {
+		t.Fatal(err)
+	}
+	del := &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
+	list := &mcm.ListMachinesRequest{MachineClass: req.MachineClass, Secret: req.Secret}
+	down := driver.WithClients(c, availableNetwork, unavailableStore{store})
+	_, err = down.DeleteMachine(ctx, del)
+	wantCode(t, err, codes.Unavailable)
+	if _, err := c.ComputeV1alpha1().Machines("tenant").Get(ctx, req.Machine.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatal("VM still present")
+	}
+	orphan, err := down.ListMachines(ctx, list)
+	if err != nil || len(orphan.MachineList) != 1 || orphan.MachineList[created.ProviderID] != req.Machine.Name {
+		t.Fatal("MCM cannot find disk-only orphan during registry outage")
+	}
+	volumes := c.StorageV1alpha1().Volumes("tenant")
+	if disks, err := volumes.List(ctx, metav1.ListOptions{}); err != nil || len(disks.Items) != 2 || len(store) != 1 {
+		t.Fatal("lost cleanup state during registry outage")
+	}
+	if _, err := d.DeleteMachine(ctx, del); err != nil {
+		t.Fatal(err)
+	}
+	if orphan, err := d.ListMachines(ctx, list); err != nil || len(orphan.MachineList) != 0 || len(store) != 0 {
+		t.Fatal("orphan after registry recovery")
+	}
 }
 
 func TestInterruptedProvisioningAlwaysHasADiscoverableRoot(t *testing.T) {
