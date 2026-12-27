@@ -17,6 +17,7 @@ This is the out-of-tree [Gardener MCM](https://github.com/gardener/machine-contr
 | `endpoint` | Central Kubernetes HTTPS origin |
 | `namespace` | Tenant namespace in central |
 | `token` | Central bearer token. Rotate it before expiry |
+| `nodeToken` | Separate read-only Central token required by the companion extension for cloud-node |
 | `caBundle` | Optional central PEM CA. Defaults to system roots |
 | `bootstrapRepository` | Fully qualified OCI path such as `registry.example.org/shoot-a/bootstrap`, without scheme, tag or digest |
 | `bootstrapUsername`, `bootstrapPassword` | Credentials for pull, push and manifest deletion on that path only |
@@ -39,10 +40,12 @@ kubectl --context central -n "$TENANT" get machines.compute.ectobase.dev,volumes
 
 - **No disks**. Check API permissions, CA certificates, private registry access, allowed hosts and free space in the sidecar's writable memory-backed `/tmp`. Allow at least 64 MiB for concurrent creates.
 - **Provisioning**. Check Volume conditions, disk size, pull Secret access and pool compatibility with the chosen cells. A Running VM with no Node points to guest bootstrap, hostname, or connectivity.
-- **Deleting**. The driver waits for central to release the VM, removes its registry manifest and then deletes its own disks. MCM also discovers disk-only attempts. Do not strip finalizers or edit identity labels. After a force deletion, compare tags and managed resources with current MCM identities before manual cleanup. Apply registry retention and garbage collection to reclaim unreferenced blobs. See [native bootstrap follow-up](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/1).
+- **Deleting**. The driver waits for central to release the VM, checks that both the registry tag and the digest from the bootstrap Volume have disappeared, then deletes its own disks. MCM also discovers disk-only attempts. Do not strip finalizers or edit identity labels. After a force deletion, compare tags and managed resources with current MCM identities before manual cleanup. Apply registry retention and garbage collection to reclaim unreferenced blobs. See [native bootstrap follow-up](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/1).
 
 ## Development
 
 Use Go 1.27.4 or newer in the 1.27 series and `xorriso` for independent ISO readback. Run `make check` for formatting, module consistency, vet, race tests, a static build and the command-line smoke test. Tests use loopback TLS endpoints and fake Kubernetes clients. No cluster credentials are required. `make image` builds and runs the container with Docker. The binary uses MCM's standard `--control-kubeconfig`, `--target-kubeconfig` and `--namespace` flags.
+
+On Linux, `make simulator` exercises the real Central API, a cell, a simulated host and a private TLS registry. Set `ECTOBASE_SIM_BINARY` to an absolute path to the matching `ectoctl-sim` binary and `ECTOBASE_SIM_KUBERNETES_BINARIES` to the directory containing Kubernetes 1.37.0's kube-apiserver and kube-controller-manager. An optional `ECTOBASE_TEST_DIR` must be a new, short directory path for Unix sockets. The [workflow](.github/workflows/ci.yaml) builds these dependencies. Only fixture setup, inspection and stale precondition probes use administrator credentials. The driver uses a tenant ServiceAccount token issued for the example role. The simulator tests admission, retries, status, orphan cleanup and real deletion conflicts. The simulated backends do not import disks, boot a VM or run EVPN.
 
 GitHub Actions checks pull requests and main. A version tag of the form `v1.2.3` publishes a Linux amd64 image to `ghcr.io/christianhuening/machine-controller-manager-provider-ectobase` after verification. Configure the seed to pull the published image before installing the extension.

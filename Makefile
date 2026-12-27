@@ -1,7 +1,7 @@
 BINARY := machine-controller-manager-provider-ectobase
 IMAGE ?= ghcr.io/christianhuening/machine-controller-manager-provider-ectobase:dev
 
-.PHONY: build test check image
+.PHONY: build test check simulator image
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/$(BINARY) ./cmd/$(BINARY)
 
@@ -14,6 +14,11 @@ check:
 	go vet ./...
 	$(MAKE) test build
 	bin/$(BINARY) --help 2>&1 | grep -q -- '--target-kubeconfig'
+
+simulator:
+	test -x "$$ECTOBASE_SIM_BINARY"
+	test -x "$$ECTOBASE_SIM_KUBERNETES_BINARIES/kube-controller-manager"
+	go test -timeout=5m -count=1 -v -run '^TestCentralSimulator$$' ./pkg/driver
 
 image:
 	docker build -t $(IMAGE) .

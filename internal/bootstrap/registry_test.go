@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/registry"
 
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/internal/bootstrap"
+	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func privateRegistry(t *testing.T) (*bootstrap.Store, ocidisk.Options) {
@@ -29,7 +30,7 @@ func privateRegistry(t *testing.T) (*bootstrap.Store, ocidisk.Options) {
 		backend.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/bootstrap", "writer", "password", "shoot-a", srv.Client())
+	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/bootstrap", "writer", "password", srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +41,7 @@ func TestCentralCanImportBootstrap(t *testing.T) {
 	store, opts := privateRegistry(t)
 	ctx := t.Context()
 	data := []byte("#cloud-config\n# test-token")
-	ref, err := store.Publish(ctx, "worker-1", "original-uid", data)
+	ref, err := store.Publish(ctx, provider.Identity{Name: "worker-1", UID: "original-uid", ClusterID: "shoot-a"}, data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,15 +66,15 @@ func TestCentralCanImportBootstrap(t *testing.T) {
 func TestBootstrapKeepsTheOriginalDiskAcrossRetries(t *testing.T) {
 	store, _ := privateRegistry(t)
 	ctx := t.Context()
-	ref, err := store.Publish(ctx, "worker-1", "first", []byte("token A"))
+	ref, err := store.Publish(ctx, provider.Identity{Name: "worker-1", UID: "first", ClusterID: "shoot-a"}, []byte("token A"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := store.Publish(ctx, "worker-1", "first", []byte("token B"))
+	second, err := store.Publish(ctx, provider.Identity{Name: "worker-1", UID: "first", ClusterID: "shoot-a"}, []byte("token B"))
 	if err != nil || ref != second {
 		t.Fatalf("retry changed immutable reference: %q, %v", second, err)
 	}
-	if _, err := store.Publish(ctx, "worker-2", "first", []byte("different")); err == nil {
+	if _, err := store.Publish(ctx, provider.Identity{Name: "worker-2", UID: "first", ClusterID: "shoot-a"}, []byte("different")); err == nil {
 		t.Fatal("replaced another Machine's bootstrap")
 	}
 }
@@ -81,34 +82,50 @@ func TestBootstrapKeepsTheOriginalDiskAcrossRetries(t *testing.T) {
 func TestCleanupRequiresOwnershipAndIsRepeatable(t *testing.T) {
 	store, opts := privateRegistry(t)
 	ctx := t.Context()
-	ref, err := store.Publish(ctx, "worker-1", "first", []byte("token"))
+	ref, err := store.Publish(ctx, provider.Identity{Name: "worker-1", UID: "first", ClusterID: "shoot-a"}, []byte("token"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Delete(ctx, "worker-2", "first"); err == nil {
+	if err := store.Delete(ctx, provider.Identity{Name: "worker-2", UID: "first", ClusterID: "shoot-a"}, ref); err == nil {
 		t.Fatal("deleted another Machine's payload")
 	}
 	if _, err := ocidisk.Resolve(ctx, ref, "", opts); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := store.Delete(ctx, "worker-1", "first"); err != nil {
+		if err := store.Delete(ctx, provider.Identity{Name: "worker-1", UID: "first", ClusterID: "shoot-a"}, ref); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := ocidisk.Resolve(ctx, ref, "", opts); err == nil {
 		t.Fatal("bootstrap manifest remains accessible")
 	}
+	repo, _, _ := strings.Cut(ref, "@")
+	host, path, _ := strings.Cut(repo, "/")
+	// The registry can keep serving a tag directly after losing the digest.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/v2/"+path+"/manifests/mcm-first", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("writer", "password")
+	res, err := opts.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("bootstrap tag remains accessible: %d", res.StatusCode)
+	}
 }
 
 func TestPublicRegistryDoesNotReceiveBootstrap(t *testing.T) {
 	srv := httptest.NewTLSServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
 	defer srv.Close()
-	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/config", "writer", "password", "shoot-a", srv.Client())
+	store, err := bootstrap.NewStore(strings.TrimPrefix(srv.URL, "https://")+"/tenant/config", "writer", "password", srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Publish(t.Context(), "worker-1", "first", []byte("token")); err == nil {
+	if _, err := store.Publish(t.Context(), provider.Identity{Name: "worker-1", UID: "first", ClusterID: "shoot-a"}, []byte("token")); err == nil {
 		t.Fatal("registry allows anonymous reads")
 	}
 }
@@ -116,18 +133,44 @@ func TestPublicRegistryDoesNotReceiveBootstrap(t *testing.T) {
 func TestSiblingShootCannotDeleteBootstrap(t *testing.T) {
 	store, opts := privateRegistry(t)
 	ctx := t.Context()
-	ref, err := store.Publish(ctx, "worker", "uid", []byte("token"))
+	ref, err := store.Publish(ctx, provider.Identity{Name: "worker", UID: "uid", ClusterID: "shoot-a"}, []byte("token"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := bootstrap.NewStore(strings.Split(ref, "@")[0], "writer", "password", "shoot-b", opts.Client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := other.Delete(ctx, "worker", "uid"); err == nil {
+	if err := store.Delete(ctx, provider.Identity{Name: "worker", UID: "uid", ClusterID: "shoot-b"}, ref); err == nil {
 		t.Fatal("cross-shoot deletion")
 	}
 	if _, err := ocidisk.Resolve(ctx, ref, "", opts); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCleanupUsesVolumeSourceWhenTagDisappears(t *testing.T) {
+	store, opts := privateRegistry(t)
+	ctx := t.Context()
+	ref, err := store.Publish(ctx, provider.Identity{Name: "worker-1", UID: "first", ClusterID: "shoot-a"}, []byte("token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, _, _ := strings.Cut(ref, "@")
+	host, path, _ := strings.Cut(repo, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "https://"+host+"/v2/"+path+"/manifests/mcm-first", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("writer", "password")
+	res, err := opts.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if _, err := ocidisk.Resolve(ctx, ref, "", opts); err != nil {
+		t.Fatalf("fixture lost digest: %v", err)
+	}
+	if err := store.Delete(ctx, provider.Identity{Name: "worker-1", UID: "first", ClusterID: "shoot-a"}, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ocidisk.Resolve(ctx, ref, "", opts); err == nil {
+		t.Fatal("tag is gone but the Volume reference still works")
 	}
 }

@@ -32,21 +32,25 @@ func (d *Driver) DeleteMachine(ctx context.Context, r *mcm.DeleteMachineRequest)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	store, err := d.repository(creds, owner.cluster)
+	store, err := d.repository(creds)
 	if err != nil {
 		return nil, err
 	}
-	if err := remove(ctx, scope.client.ComputeV1alpha1().Machines(scope.ns), owner, owner.name); err != nil {
+	if err := remove(ctx, scope.client.ComputeV1alpha1().Machines(scope.ns), owner, owner.Name); err != nil {
 		return nil, err
 	}
 
 	// Keep the disks discoverable in ListMachines until the registry has
 	// accepted cleanup, even when MCM is collecting an orphan.
-	if err := store.Delete(ctx, owner.name, owner.uid); err != nil {
+	source, err := scope.bootstrapSource(ctx, owner, creds.Repository)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.Delete(ctx, owner, source); err != nil {
 		return nil, status.Error(codes.Unavailable, "removing bootstrap manifest")
 	}
 	for _, role := range []string{"bootstrap", "root"} {
-		if err := remove(ctx, scope.client.StorageV1alpha1().Volumes(scope.ns), owner, owner.disk(role)); err != nil {
+		if err := remove(ctx, scope.client.StorageV1alpha1().Volumes(scope.ns), owner, owner.VolumeName(role)); err != nil {
 			return nil, err
 		}
 	}
@@ -60,7 +64,7 @@ type resources[T metav1.Object] interface {
 
 // A successful DELETE can leave finalizers running. Only a fresh NotFound
 // permits the next stage. Central handles release and fencing.
-func remove[T metav1.Object](ctx context.Context, c resources[T], owner identity, name string) error {
+func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider.Identity, name string) error {
 	obj, err := c.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -68,12 +72,12 @@ func remove[T metav1.Object](ctx context.Context, c resources[T], owner identity
 	if err != nil {
 		return centralError(err, "reading "+name+" before deletion")
 	}
-	if !owner.owns(obj.GetLabels()) {
+	if !owner.Owns(obj.GetLabels()) {
 		// A new incarnation can take the name while old disks are being
 		// released. Never touch the replacement or a disk it still names.
 		if vm, ok := any(obj).(*compute.Machine); ok {
 			for _, disk := range vm.Spec.Volumes {
-				if disk.VolumeRef.Name == owner.disk("root") || disk.VolumeRef.Name == owner.disk("bootstrap") {
+				if disk.VolumeRef.Name == owner.VolumeName("root") || disk.VolumeRef.Name == owner.VolumeName("bootstrap") {
 					return status.Error(codes.FailedPrecondition, "replacement references old disks")
 				}
 			}

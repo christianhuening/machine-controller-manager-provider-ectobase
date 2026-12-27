@@ -38,11 +38,11 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	store, err := d.repository(creds, owner.cluster)
+	store, err := d.repository(creds)
 	if err != nil {
 		return nil, err
 	}
-	ns, name, uid, s := scope.ns, owner.name, owner.uid, scope.spec
+	ns, name, uid, s := scope.ns, owner.Name, owner.UID, scope.spec
 	data := r.Secret.Data["userData"]
 	if len(data) == 0 || len(data) > 1<<20 {
 		return nil, status.Error(codes.InvalidArgument, "require resolved userData up to 1 MiB")
@@ -63,7 +63,7 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 		}}},
 	}}
 	old, err := scope.client.ComputeV1alpha1().Machines(ns).Get(ctx, name, metav1.GetOptions{})
-	if err == nil && (!owner.owns(old.Labels) || old.DeletionTimestamp != nil) {
+	if err == nil && (!owner.Owns(old.Labels) || old.DeletionTimestamp != nil) {
 		return nil, status.Error(codes.AlreadyExists, "incompatible central Machine")
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -74,16 +74,22 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	if err := scope.ensureVolume(ctx, owner, meta, root); err != nil {
 		return nil, err
 	}
-	ref, err := scope.bootstrapImage(ctx, owner, store, data, creds.Repository)
+	ref, err := scope.bootstrapSource(ctx, owner, creds.Repository)
 	if err != nil {
 		return nil, err
+	}
+	if ref == "" {
+		ref, err = store.Publish(ctx, owner, data)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "publishing config drive to private registry")
+		}
 	}
 	config := disk{role: "bootstrap", image: ref, pullSecret: creds.PullSecret, size: resource.MustParse("2Mi")}
 	if err := scope.ensureVolume(ctx, owner, meta, config); err != nil {
 		return nil, err
 	}
 	for _, role := range []string{"root", "bootstrap"} {
-		vm.Spec.Volumes = append(vm.Spec.Volumes, compute.MachineVolume{Name: role, VolumeRef: compute.LocalObjectReference{Name: owner.disk(role)}})
+		vm.Spec.Volumes = append(vm.Spec.Volumes, compute.MachineVolume{Name: role, VolumeRef: compute.LocalObjectReference{Name: owner.VolumeName(role)}})
 	}
 	if _, err := scope.client.ComputeV1alpha1().Machines(ns).Create(ctx, vm, metav1.CreateOptions{}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
@@ -93,7 +99,7 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 		if err != nil {
 			return nil, centralError(err, "reading Machine after create conflict")
 		}
-		if old.DeletionTimestamp != nil || !owner.owns(old.Labels) || !equality.Semantic.DeepEqual(old.Spec, vm.Spec) {
+		if old.DeletionTimestamp != nil || !owner.Owns(old.Labels) || !equality.Semantic.DeepEqual(old.Spec, vm.Spec) {
 			return nil, status.Error(codes.AlreadyExists, "incompatible central Machine")
 		}
 	}
@@ -105,19 +111,15 @@ type disk struct {
 	size                    resource.Quantity
 }
 
-func (s *scope) bootstrapImage(ctx context.Context, owner identity, store Bootstrap, data []byte, repo string) (string, error) {
-	v, err := s.client.StorageV1alpha1().Volumes(s.ns).Get(ctx, owner.disk("bootstrap"), metav1.GetOptions{})
+func (s *scope) bootstrapSource(ctx context.Context, owner provider.Identity, repo string) (string, error) {
+	v, err := s.client.StorageV1alpha1().Volumes(s.ns).Get(ctx, owner.VolumeName("bootstrap"), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		ref, err := store.Publish(ctx, owner.name, owner.uid, data)
-		if err != nil {
-			return "", status.Error(codes.Unavailable, "publishing config drive to private registry")
-		}
-		return ref, nil
+		return "", nil
 	}
 	if err != nil {
 		return "", centralError(err, "checking bootstrap Volume")
 	}
-	if owner.owns(v.Labels) && v.Spec.Source != nil && v.Spec.Source.Image != nil {
+	if owner.Owns(v.Labels) && v.Spec.Source != nil && v.Spec.Source.Image != nil {
 		ref := v.Spec.Source.Image.Reference
 		if _, err := ociref.Parse(ref); err == nil && strings.HasPrefix(ref, repo+"@sha256:") {
 			return ref, nil
@@ -126,7 +128,7 @@ func (s *scope) bootstrapImage(ctx context.Context, owner identity, store Bootst
 	return "", status.Error(codes.AlreadyExists, "incompatible bootstrap Volume")
 }
 
-func (s *scope) ensureVolume(ctx context.Context, owner identity, meta metav1.ObjectMeta, d disk) error {
+func (s *scope) ensureVolume(ctx context.Context, owner provider.Identity, meta metav1.ObjectMeta, d disk) error {
 	img := &storage.OCIImageSource{Reference: d.image}
 	if d.pullSecret != "" {
 		img.PullSecretRef = &storage.LocalObjectReference{Name: d.pullSecret}
@@ -135,7 +137,7 @@ func (s *scope) ensureVolume(ctx context.Context, owner identity, meta metav1.Ob
 		VolumeClassRef: storage.LocalObjectReference{Name: s.spec.VolumeClass},
 		Size:           d.size, Source: &storage.VolumeSource{Image: img},
 	}}
-	v.Name = owner.disk(d.role)
+	v.Name = owner.VolumeName(d.role)
 	volumes := s.client.StorageV1alpha1().Volumes(s.ns)
 	_, err := volumes.Create(ctx, v, metav1.CreateOptions{})
 	if err == nil {
@@ -148,7 +150,7 @@ func (s *scope) ensureVolume(ctx context.Context, owner identity, meta metav1.Ob
 	if err != nil {
 		return centralError(err, "reading Volume after create conflict")
 	}
-	if old.DeletionTimestamp != nil || !owner.owns(old.Labels) || old.Spec.VolumeClassRef != v.Spec.VolumeClassRef ||
+	if old.DeletionTimestamp != nil || !owner.Owns(old.Labels) || old.Spec.VolumeClassRef != v.Spec.VolumeClassRef ||
 		old.Spec.Size.Cmp(v.Spec.Size) != 0 || !equality.Semantic.DeepEqual(old.Spec.Source, v.Spec.Source) {
 		return status.Error(codes.AlreadyExists, "incompatible "+d.role+" Volume")
 	}

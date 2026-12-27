@@ -5,8 +5,6 @@ package driver
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
 	"strings"
 
 	central "github.com/ectobase/ectobase/client-go/clientset/versioned"
@@ -24,8 +22,8 @@ import (
 )
 
 type Bootstrap interface {
-	Publish(context.Context, string, string, []byte) (string, error)
-	Delete(context.Context, string, string) error
+	Publish(context.Context, provider.Identity, []byte) (string, error)
+	Delete(context.Context, provider.Identity, string) error
 }
 
 // New resolves credentials on every operation so secret rotation takes effect immediately.
@@ -53,14 +51,14 @@ func (d *Driver) GetMachineStatus(ctx context.Context, r *mcm.GetMachineStatusRe
 	if err != nil {
 		return nil, err
 	}
-	vm, err := scope.client.ComputeV1alpha1().Machines(scope.ns).Get(ctx, owner.name, metav1.GetOptions{})
+	vm, err := scope.client.ComputeV1alpha1().Machines(scope.ns).Get(ctx, owner.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, status.Error(codes.NotFound, "central Machine not found")
 	}
 	if err != nil {
 		return nil, centralError(err, "reading central Machine")
 	}
-	if !owner.owns(vm.Labels) {
+	if !owner.Owns(vm.Labels) {
 		if r.Machine.DeletionTimestamp != nil {
 			return nil, status.Error(codes.NotFound, "no matching central Machine")
 		}
@@ -103,29 +101,23 @@ func (d *Driver) scope(class *machine.MachineClass, secret *v1.Secret) (*scope, 
 	return &scope{client: client, spec: spec, ns: ns}, nil
 }
 
-type identity struct{ name, uid, cluster string }
-
 // MCM's orphan collector supplies only the provider ID. A restored seed
 // Machine also has a different UID, but retains its original provider ID.
-func (s *scope) identity(vm *machine.Machine) (identity, error) {
+func (s *scope) identity(vm *machine.Machine) (provider.Identity, error) {
 	if vm == nil || len(validation.IsDNS1123Label(vm.Name)) > 0 {
-		return identity{}, status.Error(codes.InvalidArgument, "invalid Machine name")
+		return provider.Identity{}, status.Error(codes.InvalidArgument, "invalid Machine name")
 	}
 	uid := string(vm.UID)
 	if id := vm.Spec.ProviderID; id != "" {
 		var ok bool
 		if uid, ok = strings.CutPrefix(id, provider.ID(s.ns, vm.Name, "")); !ok {
-			return identity{}, status.Error(codes.InvalidArgument, "provider ID does not match tenant or Machine")
+			return provider.Identity{}, status.Error(codes.InvalidArgument, "provider ID does not match tenant or Machine")
 		}
 	}
 	if len(validation.IsDNS1123Label(uid)) > 0 {
-		return identity{}, status.Error(codes.InvalidArgument, "invalid Machine UID")
+		return provider.Identity{}, status.Error(codes.InvalidArgument, "invalid Machine UID")
 	}
-	return identity{name: vm.Name, uid: uid, cluster: s.spec.ClusterID}, nil
-}
-
-func (i identity) owns(labels map[string]string) bool {
-	return labels[provider.MachineLabel] == i.name && labels[provider.ClusterLabel] == i.cluster && labels[provider.UIDLabel] == i.uid
+	return provider.Identity{Name: vm.Name, UID: uid, ClusterID: s.spec.ClusterID}, nil
 }
 
 // ListMachines also reports interrupted creations and deletions. MCM may
@@ -163,13 +155,6 @@ func (d *Driver) ListMachines(ctx context.Context, r *mcm.ListMachinesRequest) (
 		add(disk.Labels)
 	}
 	return result, nil
-}
-
-// A Machine name may already fill all 63 bytes of a Volume name. Include
-// the incarnation to avoid reattaching a previous worker's disks.
-func (i identity) disk(role string) string {
-	key := sha256.Sum256([]byte(i.cluster + "/" + i.name + "/" + i.uid))
-	return fmt.Sprintf("%.32s-%x-%s", i.name, key[:10], role)
 }
 
 // All attachments are part of the central Machine spec at creation.

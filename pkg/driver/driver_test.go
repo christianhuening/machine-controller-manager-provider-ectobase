@@ -34,6 +34,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/driver"
+	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func request() *mcm.CreateMachineRequest {
@@ -69,11 +70,14 @@ func TestGetMachineStatusConfirmsAbsence(t *testing.T) {
 
 type registry map[string]string
 
-func (s registry) Publish(_ context.Context, name, uid string, data []byte) (string, error) {
-	s[uid] = string(data)
+func (s registry) Publish(_ context.Context, owner provider.Identity, data []byte) (string, error) {
+	s[owner.UID] = string(data)
 	return "registry.example.org/shoot/config@sha256:" + strings.Repeat("1", 64), nil
 }
-func (s registry) Delete(_ context.Context, name, uid string) error { delete(s, uid); return nil }
+func (s registry) Delete(_ context.Context, owner provider.Identity, source string) error {
+	delete(s, owner.UID)
+	return nil
+}
 
 func TestCreateBootsFromRootWithPrivateConfigDrive(t *testing.T) {
 	c := fake.NewSimpleClientset()
@@ -403,16 +407,7 @@ func TestRealClientUsesCurrentSecretAndRedactsFailures(t *testing.T) {
 
 func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 	ctx := t.Context()
-	handler := registryserver.New(registryserver.Logger(log.New(io.Discard, "", 0)))
-	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if user, password, ok := r.BasicAuth(); !ok || user != "writer" || password != "password" {
-			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		handler.ServeHTTP(w, r)
-	}))
-	defer registry.Close()
+	registry := privateRegistry(t)
 	var mu sync.Mutex
 	var objects []string
 	central := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -540,7 +535,7 @@ func TestOrphanCleanupSurvivesAReplacementWithTheSameName(t *testing.T) {
 
 type unavailableStore struct{ registry }
 
-func (unavailableStore) Publish(context.Context, string, string, []byte) (string, error) {
+func (unavailableStore) Publish(context.Context, provider.Identity, []byte) (string, error) {
 	return "", errors.New("registry unavailable")
 }
 
@@ -605,4 +600,19 @@ func TestHeldVolumePreventsCompletion(t *testing.T) {
 	if _, err := d.DeleteMachine(ctx, del); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func privateRegistry(t *testing.T) *httptest.Server {
+	t.Helper()
+	handler := registryserver.New(registryserver.Logger(log.New(io.Discard, "", 0)))
+	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, password, ok := r.BasicAuth(); !ok || user != "writer" || password != "password" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(registry.Close)
+	return registry
 }

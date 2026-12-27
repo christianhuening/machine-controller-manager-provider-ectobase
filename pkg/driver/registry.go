@@ -15,7 +15,7 @@ import (
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
-func (d *Driver) repository(creds *provider.BootstrapCredentials, cluster string) (Bootstrap, error) {
+func (d *Driver) repository(creds *provider.BootstrapCredentials) (Bootstrap, error) {
 	if d.store != nil {
 		return d.store, nil
 	}
@@ -29,7 +29,7 @@ func (d *Driver) repository(creds *provider.BootstrapCredentials, cluster string
 		}
 		return nil
 	}}
-	store, err := bootstrap.NewStore(creds.Repository, creds.Username, creds.Password, cluster, client)
+	store, err := bootstrap.NewStore(creds.Repository, creds.Username, creds.Password, client)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid bootstrap repository configuration")
 	}
