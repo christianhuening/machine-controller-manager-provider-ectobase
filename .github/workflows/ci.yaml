@@ -1,0 +1,94 @@
+name: Verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorriso
+      - run: make check
+
+  simulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorriso
+      - name: Build the selected Ectobase simulator
+        run: |
+          set -euo pipefail
+          go mod download
+          ectobase="$(go list -m -f '{{.Version}}' github.com/ectobase/ectobase)"
+          mkdir "$RUNNER_TEMP/simbuild"
+          cd "$RUNNER_TEMP/simbuild"
+          go mod init example.test/simbuild
+          # Include Central's own apiserver-kit override only in this test build.
+          go mod edit -require="github.com/ectobase/ectobase@$ectobase" \
+            -replace=go.opendefense.cloud/kit=github.com/trevex/apiserver-kit@v0.0.0-20261223194237-ac97333aab91
+          go build -mod=mod -o "$RUNNER_TEMP/ectoctl-sim" github.com/ectobase/ectobase/cmd/ectoctl-sim
+      - name: Exercise Central admission and the tenant role
+        run: |
+          set -euo pipefail
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.4-0.20261123171039-055e78270477
+          assets="$(setup-envtest use -p path 1.37.0)"
+          url="https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kube-controller-manager"
+          curl -fsSL --retry 3 "$url" -o "$assets/kube-controller-manager"
+          checksum="$(curl -fsSL --retry 3 "$url.sha256")"
+          printf '%s  %s\n' "$checksum" "$assets/kube-controller-manager" | sha256sum --check
+          chmod +x "$assets/kube-controller-manager"
+          export ECTOBASE_SIM_KUBERNETES_BINARIES="$assets"
+          export ECTOBASE_SIM_BINARY="$RUNNER_TEMP/ectoctl-sim"
+          export ECTOBASE_TEST_DIR="$RUNNER_TEMP/sim"
+          make simulator
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: make image
+
+  publish:
+    needs: [check, simulator, image]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Publish versioned image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          make image IMAGE="$image"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"

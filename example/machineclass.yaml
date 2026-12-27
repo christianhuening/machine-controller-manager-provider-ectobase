@@ -1,0 +1,32 @@
+apiVersion: machine.sapcloud.io/v1alpha1
+kind: MachineClass
+metadata:
+  name: shoot--demo--test-pool-z1-abcd
+  namespace: shoot--demo--test
+provider: ectobase
+credentialsSecretRef:
+  name: cloudprovider
+  namespace: shoot--demo--test
+secretRef:
+  name: shoot--demo--test-pool-z1-abcd
+  namespace: shoot--demo--test
+nodeTemplate:
+  instanceType: small
+  architecture: amd64
+  capacity: {cpu: "2", memory: 4Gi, gpu: "0"}
+  region: lab
+  zone: lab-a
+providerSpec:
+  clusterID: 321026ff-5251-4471-ad4a-c31819474ae5
+  machineClass: small
+  volumeClass: ceph
+  rootSize: 20Gi
+  image: registry.example.org/disks/guest:1.0.0
+  imagePullSecret: images
+  networkClass: evpn
+  network: workers
+  networkUID: 9ea40d7b-d8bb-4a81-ac65-940fb366c0c6
+  region: lab
+  zone: lab-a
+  cellSelector:
+    topology.kubernetes.io/zone: lab-a
