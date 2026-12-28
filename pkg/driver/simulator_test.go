@@ -44,8 +44,8 @@ import (
 // TestCentralSimulator exercises real API admission, retry and deletion in
 // central. The simulator has no guest, EVPN controller or OCI import backend.
 func TestCentralSimulator(t *testing.T) {
-	if os.Getenv("ECTOBASE_SIM_BINARY") == "" {
-		t.Skip("set ECTOBASE_SIM_BINARY and ECTOBASE_SIM_KUBERNETES_BINARIES")
+	if os.Getenv("ECTOBASE_TEST_DRIVER") == "" {
+		t.Skip("use make simulator with ECTOBASE_SIM_BINARY and ECTOBASE_SIM_KUBERNETES_BINARIES")
 	}
 	dir := os.Getenv("ECTOBASE_TEST_DIR")
 	if dir == "" {

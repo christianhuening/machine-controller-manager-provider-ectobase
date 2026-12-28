@@ -291,8 +291,7 @@ func TestOrphanDeletionWaitsForReleaseAndUsesUIDPreconditions(t *testing.T) {
 	req.Machine.UID = ""
 	req.Machine.Spec.ProviderID = created.ProviderID
 	del := &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
-	_, err = d.DeleteMachine(ctx, del)
-	wantCode(t, err, codes.Unavailable)
+	expectReleaseTimeout(t, d, del)
 	disks, err := c.StorageV1alpha1().Volumes("tenant").List(ctx, metav1.ListOptions{})
 	if err != nil || len(disks.Items) != 2 || len(store) != 1 {
 		t.Fatal("removed disks before VM release")
@@ -649,8 +648,7 @@ func TestHeldVolumePreventsCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
-	_, err = d.DeleteMachine(ctx, del)
-	wantCode(t, err, codes.Unavailable)
+	expectReleaseTimeout(t, d, del)
 	v, err = volumes.Get(ctx, v.Name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
