@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,7 +40,7 @@ import (
 // exerciseSidecar runs the built MCM provider with seed and Shoot APIs on
 // the disposable simulator cluster. The driver's only Central credentials
 // still come from the tenant Secret. No kubelet or OS runs in this test.
-func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, registry *httptest.Server) {
+func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, registry *registryServer) {
 	t.Helper()
 	ctx := t.Context()
 	cfg := env.Central().Config()
@@ -161,9 +160,32 @@ func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, 
 		t.Fatal("bootstrap token still valid after MCM marked the worker Running")
 	}
 
+	// Force the real MCM to record a failed deletion after the VM has gone.
+	// Keep the registry unavailable until we see the seed's status update.
+	registry.blockDeletes.Store(true)
+	defer registry.blockDeletes.Store(false)
 	if err := api.Delete(ctx, seed); err != nil {
 		t.Fatal(err)
 	}
+	if err := wait.PollUntilContextTimeout(ctx, time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		if err := api.Get(ctx, key, seed); err != nil {
+			return false, err
+		}
+		op := seed.Status.LastOperation
+		return op.State == machine.MachineStateFailed && op.Type == machine.MachineOperationDelete && strings.Contains(op.Description, "removing bootstrap manifest"), nil
+	}); err != nil {
+		t.Fatalf("MCM did not report registry outage: %v (operation %q)", err, seed.Status.LastOperation.Description)
+	}
+	if state := seed.Status.LastKnownState; state == "" || strings.Contains(state, token) || strings.Contains(state, url) {
+		t.Fatal("expected MCM to persist the release identities without bootstrap data")
+	}
+	if err := api.Get(ctx, tenantKey, &compute.Machine{}); !apierrors.IsNotFound(err) {
+		t.Fatal("registry cleanup ran before VM release")
+	}
+	if err := api.Get(ctx, client.ObjectKeyFromObject(config), &storage.Volume{}); err != nil {
+		t.Fatal("lost the bootstrap disk during a registry outage")
+	}
+	registry.blockDeletes.Store(false)
 	if err := wait.PollUntilContextTimeout(ctx, time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
 		err := api.Get(ctx, key, seed)
 		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)

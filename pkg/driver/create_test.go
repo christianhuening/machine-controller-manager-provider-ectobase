@@ -27,11 +27,11 @@ import (
 func testCentral() *fake.Clientset {
 	c := fake.NewSimpleClientset()
 	serial := 0
-	c.PrependReactor("create", "volumes", func(a ktesting.Action) (bool, runtime.Object, error) {
-		disk := a.(ktesting.CreateAction).GetObject().(*storage.Volume)
-		if disk.UID == "" {
+	c.PrependReactor("create", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+		obj := a.(ktesting.CreateAction).GetObject().(metav1.Object)
+		if obj.GetUID() == "" {
 			serial++
-			disk.UID = types.UID(fmt.Sprintf("disk-%d", serial))
+			obj.SetUID(types.UID(fmt.Sprintf("central-%d", serial)))
 		}
 		return false, nil, nil
 	})

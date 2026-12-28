@@ -672,15 +672,25 @@ func TestHeldVolumePreventsCompletion(t *testing.T) {
 	}
 }
 
-func privateRegistry(t *testing.T) *httptest.Server {
+type registryServer struct {
+	*httptest.Server
+	blockDeletes atomic.Bool
+}
+
+func privateRegistry(t *testing.T) *registryServer {
 	t.Helper()
 	handler := registryserver.New(registryserver.Logger(log.New(io.Discard, "", 0)))
-	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	registry := &registryServer{}
+	registry.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, password, ok := r.BasicAuth()
 		reader := user == "reader" && password == "pull-only" && (r.Method == http.MethodGet || r.Method == http.MethodHead)
 		if !ok || !reader && (user != "writer" || password != "password") {
 			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodDelete && registry.blockDeletes.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		handler.ServeHTTP(w, r)

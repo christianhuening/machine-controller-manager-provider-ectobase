@@ -144,15 +144,21 @@ func TestCancelWhileCentralIsTerminating(t *testing.T) {
 
 func TestReleaseRechecksMachineIdentity(t *testing.T) {
 	f := provision(t)
+	deletes := 0
 	f.client.PrependReactor("delete", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
+		deletes++
+		if deletes > 1 {
+			return false, nil, nil
+		}
 		// The original vanishes but the same name and labels are already present.
 		f.vm.UID = "different-uid"
 		return true, nil, f.client.Tracker().Update(a.GetResource(), f.vm, a.GetNamespace())
 	})
-	wantCode(t, f.remove(t.Context()), codes.Aborted)
+	wantCode(t, f.attempt(t.Context(), f.store), codes.Aborted)
 	if len(f.store) != 1 {
 		t.Fatal("removed bootstrap during ownership change")
 	}
+	f.noCleanup(t, codes.Aborted)
 }
 
 func TestReleaseWaitsForDetachedDisksWithFreshPreconditions(t *testing.T) {
@@ -368,52 +374,70 @@ func (s updatingRegistry) Delete(ctx context.Context, owner provider.Identity, s
 	return nil
 }
 
-func TestReleaseRejectsVolumeRecreatedDuringManifestCleanup(t *testing.T) {
-	for _, tc := range []struct {
-		role   string
-		absent bool
-	}{{"bootstrap", false}, {"root", false}, {"bootstrap", true}, {"root", true}} {
-		name := tc.role
-		if tc.absent {
-			name += " initially absent"
+type diskReplacement struct {
+	role   string
+	absent bool
+}
+
+var diskReplacements = []diskReplacement{
+	{"bootstrap", false}, {"root", false}, {"bootstrap", true}, {"root", true},
+}
+
+func (tc diskReplacement) name() string {
+	if tc.absent {
+		return tc.role + " initially absent"
+	}
+	return tc.role
+}
+
+func (tc diskReplacement) prepare(t *testing.T, f *releaseFixture) (string, func()) {
+	t.Helper()
+	ctx := t.Context()
+	volumes := f.client.StorageV1alpha1().Volumes("tenant")
+	name := f.bootstrap.VolumeRef.Name
+	if tc.role == "root" {
+		name = f.root.VolumeRef.Name
+	}
+	disk, err := volumes.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remove := func() {
+		t.Helper()
+		if err := volumes.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
+	}
+	if tc.absent {
+		remove()
+	}
+	return name, func() {
+		t.Helper()
+		if !tc.absent {
+			remove()
+		}
+		disk.UID = "new-disk"
+		if _, err := volumes.Create(ctx, disk, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReleaseRejectsVolumeRecreatedDuringManifestCleanup(t *testing.T) {
+	for _, tc := range diskReplacements {
+		t.Run(tc.name(), func(t *testing.T) {
 			f := provision(t)
 			ctx := t.Context()
 			volumes := f.client.StorageV1alpha1().Volumes("tenant")
-			diskName := f.bootstrap.VolumeRef.Name
-			if tc.role == "root" {
-				diskName = f.root.VolumeRef.Name
-			}
-			disk, err := volumes.Get(ctx, diskName, metav1.GetOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			disk.UID = "original-disk"
-			if _, err := volumes.Update(ctx, disk, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			remove := func() {
-				if err := volumes.Delete(ctx, diskName, metav1.DeleteOptions{}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tc.absent {
-				remove()
-			}
-			store := updatingRegistry{f.store, func() {
-				if !tc.absent {
-					remove()
-				}
-				disk.UID = "new-disk"
-				if _, err := volumes.Create(ctx, disk, metav1.CreateOptions{}); err != nil {
-					t.Fatal(err)
-				}
-			}}
-			f.driver = driver.WithClients(f.client, availableNetwork, store)
-			err = f.remove(ctx)
+			diskName, replace := tc.prepare(t, f)
+			err := f.attempt(ctx, updatingRegistry{f.store, replace})
 			if replacement, getErr := volumes.Get(ctx, diskName, metav1.GetOptions{}); getErr != nil || replacement.UID != "new-disk" {
 				t.Fatal("destroyed a new disk with matching ownership labels")
+			}
+			if tc.absent && tc.role == "root" {
+				if _, err := volumes.Get(ctx, f.bootstrap.VolumeRef.Name, metav1.GetOptions{}); err != nil {
+					t.Fatal("removed bootstrap after an absent root reappeared")
+				}
 			}
 			wantCode(t, err, codes.Aborted)
 		})

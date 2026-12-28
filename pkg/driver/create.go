@@ -219,13 +219,21 @@ func (s *scope) bootstrapSource(ctx context.Context, owner provider.Identity, re
 	if err != nil {
 		return "", nil, centralError(err, "checking bootstrap Volume")
 	}
+	ref, err := bootstrapReference(v, owner, repo)
+	if err != nil {
+		return "", nil, err
+	}
+	return ref, v, nil
+}
+
+func bootstrapReference(v *storage.Volume, owner provider.Identity, repo string) (string, error) {
 	if owner.Owns(v.Labels) && v.Spec.Source != nil && v.Spec.Source.Image != nil {
 		ref := v.Spec.Source.Image.Reference
 		if _, err := ociref.Parse(ref); err == nil && strings.HasPrefix(ref, repo+"@sha256:") {
-			return ref, v, nil
+			return ref, nil
 		}
 	}
-	return "", nil, status.Error(codes.AlreadyExists, "incompatible bootstrap Volume")
+	return "", status.Error(codes.AlreadyExists, "incompatible bootstrap Volume")
 }
 
 func (p *machinePlan) ensureVolume(ctx context.Context, want *storage.Volume) error {
