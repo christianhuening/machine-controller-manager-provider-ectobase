@@ -10,6 +10,14 @@ The provider runs beside Gardener's machine-controller-manager (MCM). It talks t
 4. Retry after any partial write. Require ownership by the same Shoot and machine identity before reusing or deleting an object. List only this Shoot's managed machines.
 5. On deletion wait for the central Machine to disappear before deleting its disks. Verify removal of the bootstrap tag and the digest from the Volume source. Wait for storage cleanup. Use Kubernetes UID preconditions so that a replacement is safe even if a read races a delete.
 
+## Deletion during scale-down
+
+[MCM records a failed delete operation](https://github.com/gardener/machine-controller-manager/blob/v0.63.1/pkg/util/provider/machinecontroller/machine_util.go#L1859-L1894) even for a request it will retry. [Gardener checks failed Machines](https://github.com/gardener/gardener/blob/v1.156.1/extensions/pkg/controller/worker/genericactuator/actuator_reconcile.go#L427-L441) before accepting a scaled-down pool. Returning a retry immediately after Central accepts a DELETE can therefore interrupt hibernation.
+
+Each `DeleteMachine` call gives the VM, registry cleanup and both disks a shared two-minute budget, shortened by caller cancellation. The driver polls once per second while a finalizer or disk holder remains. It checks the owner on each read and sends UID and resource version preconditions on each DELETE. It may retry a conflict after observing a new resource version on the same owned object. A changed identity stops the attempt. After an accepted DELETE it waits for absence. A stall returns a retryable error to MCM, leaving Central in charge of release and fencing.
+
+After VM release the driver records each disk’s UID or its absence. It refuses to delete a disk created during registry cleanup, even if its labels match. The driver checks for a replacement Machine before removing the manifest and before every disk DELETE, including conflict retries. A replacement can already reference a disk before Central records its holder. Each check also confirms that previously released disks are still absent. The driver repeats these checks before returning success. These reads cannot make changes to different Kubernetes objects atomic. Reserve the worker namespace and generated disk names for the provider. Central remains responsible for fencing and attachment safety.
+
 ## Why a second disk
 
 The [Machine API](https://github.com/ectobase/ectobase/blob/759b039112afe90748dec180d66cbb2c706c6c1f/api/compute/v1alpha1/machine_types.go) has no guest bootstrap field. An extra disk uses the existing [OCI disk import contract](https://github.com/ectobase/ectobase/blob/759b039112afe90748dec180d66cbb2c706c6c1f/docs/providers/disk-artifact.md). Use an OpenStack configuration drive with label `config-2` because the hypervisor can already expose an empty `cidata` device. The guest must read the configuration drive and use the supplied node name.
