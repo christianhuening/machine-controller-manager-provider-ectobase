@@ -14,7 +14,7 @@ import (
 	"k8s.io/component-base/logs"
 	"k8s.io/component-base/version/verflag"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/driver"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/driver"
 )
 
 func main() {

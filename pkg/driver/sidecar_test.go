@@ -34,8 +34,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/internal/testutil"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/internal/testutil"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 // exerciseSidecar runs the built MCM provider with seed and Shoot APIs on

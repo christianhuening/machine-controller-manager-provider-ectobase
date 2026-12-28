@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/internal/bootstrap"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/internal/testutil"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/internal/bootstrap"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/internal/testutil"
 )
 
 func TestGuestCanReadConfigDrive(t *testing.T) {

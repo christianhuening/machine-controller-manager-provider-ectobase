@@ -13,7 +13,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 // NetworkLookup reads the current EVPN Network by tenant and name.

@@ -1,8 +1,8 @@
 # Machine Controller Manager provider for Ectobase
 
-This is the out-of-tree [Gardener MCM](https://github.com/gardener/machine-controller-manager/tree/v0.63.1) provider for Ectobase. It runs in the Shoot control plane on a seed. The [companion extension](https://github.com/christianhuening/gardener-extension-provider-ectobase) installs the sidecar and generates MachineClasses. The driver creates tenant Machines and persistent Volumes in central.
+This is the out-of-tree [Gardener MCM](https://github.com/gardener/machine-controller-manager/tree/v0.63.1) provider for Ectobase. It runs in the Shoot control plane on a seed. The [companion extension](https://github.com/ectobase/gardener-extension-provider-ectobase) installs the sidecar and generates MachineClasses. The driver creates tenant Machines and persistent Volumes in central.
 
-**Experimental.** Tested with the Ectobase [v1alpha1 client at 759b039](https://github.com/ectobase/ectobase/tree/759b039112afe90748dec180d66cbb2c706c6c1f) and MCM v0.63.1. A real guest and Shoot join still need [qualification](https://github.com/christianhuening/gardener-extension-provider-ectobase/issues/1). There is no Ectobase CSI driver here. MCM ignores unrelated PVs during drain.
+**Experimental.** Tested with the Ectobase [v1alpha1 client at 759b039](https://github.com/ectobase/ectobase/tree/759b039112afe90748dec180d66cbb2c706c6c1f) and MCM v0.63.1. A real guest and Shoot join still need [qualification](https://github.com/ectobase/gardener-extension-provider-ectobase/issues/1). There is no Ectobase CSI driver here. MCM ignores unrelated PVs during drain.
 
 ## Before provisioning
 
@@ -28,7 +28,7 @@ Keep the endpoint, namespace and repository stable for the lifetime of the Shoot
 
 ## Lifecycle and diagnosis
 
-The [class example](example/machineclass.yaml) shows the wire format for a single zone. Set a non-empty `cellSelector` that restricts placement to cells in the advertised region and zone. The [design](docs/design.md) explains the identity and disk choices. The extension sets `networkUID` from the observed EVPN Network. The driver requires the same UID and a live, Ready network with an allocated VNI and MTU before writing disks and again before VM creation. Central attaches the network by name, leaving a [race with same-name replacements](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/5). Reserve that network until the last worker has been deleted.
+The [class example](example/machineclass.yaml) shows the wire format for a single zone. Set a non-empty `cellSelector` that restricts placement to cells in the advertised region and zone. The [design](docs/design.md) explains the identity and disk choices. The extension sets `networkUID` from the observed EVPN Network. The driver requires the same UID and a live, Ready network with an allocated VNI and MTU before writing disks and again before VM creation. Central attaches the network by name, leaving a [race with same-name replacements](https://github.com/ectobase/machine-controller-manager-provider-ectobase/issues/5). Reserve that network until the last worker has been deleted.
 
 The MCM name must be a DNS label of at most 63 bytes. `ectobase://<namespace>/<machine>/<original-uid>` is stable through seed migration. A VM has `root` first and a 2 MiB `bootstrap` Volume second. Both disks must fit the chosen VolumeClass. Config drives carry sensitive data in a raw ISO with the `config-2` label. The registry tag is `mcm-<original-uid>`. The Volume imports by digest. Keep the manifest available through import. Retries reuse the original disk. Replace a worker if its bootstrap token expired before first boot.
 
@@ -42,7 +42,7 @@ kubectl --context central -n "$TENANT" get machines.compute.ectobase.dev,volumes
 
 - **No disks**. Check API permissions, CA certificates, private registry access, allowed hosts and free space in the sidecar's writable memory-backed `/tmp`. Allow at least 64 MiB for concurrent creates.
 - **Provisioning**. Check Volume conditions, disk size, pull Secret access and pool compatibility with the chosen cells. For a [disk identity or holder error](docs/design.md#disk-identity-during-provisioning), compare the holder name and UID with the Central Machine. Compare each Volume UID with any earlier record of the disk. Keep the provider as the only writer of generated disk names. A Running VM with no Node points to guest bootstrap, hostname, or connectivity.
-- **Deleting**. The driver [waits up to two minutes per call](docs/design.md#deletion-during-scale-down) for normal finalization. It waits for central to release the VM, checks that both the registry tag and the digest from the bootstrap Volume have disappeared, then deletes its own disks. MCM also discovers disk-only attempts. Do not strip finalizers or edit identity labels. After a force deletion, compare tags and managed resources with current MCM identities before manual cleanup. Apply registry retention and garbage collection to reclaim unreferenced blobs. See [native bootstrap follow-up](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/1).
+- **Deleting**. The driver [waits up to two minutes per call](docs/design.md#deletion-during-scale-down) for normal finalization. It waits for central to release the VM, checks that both the registry tag and the digest from the bootstrap Volume have disappeared, then deletes its own disks. MCM also discovers disk-only attempts. Do not strip finalizers or edit identity labels. After a force deletion, compare tags and managed resources with current MCM identities before manual cleanup. Apply registry retention and garbage collection to reclaim unreferenced blobs. See [native bootstrap follow-up](https://github.com/ectobase/machine-controller-manager-provider-ectobase/issues/1).
 
 ## Development
 
@@ -54,4 +54,4 @@ The test runs the built sidecar with both MCM kubeconfigs pointing to the dispos
 
 Direct driver calls check repeat creation, placement, orphan cleanup after network loss and real deletion conflicts. The simulated host does not boot a guest or run EVPN. Storage models the import delay. A real guest, separate clusters and an actual Shoot join remain part of qualification.
 
-GitHub Actions checks pull requests and main. A version tag of the form `v1.2.3` publishes a Linux amd64 image to `ghcr.io/christianhuening/machine-controller-manager-provider-ectobase` after verification. Configure the seed to pull the published image before installing the extension.
+GitHub Actions checks pull requests and main. A version tag of the form `v1.2.3` publishes a Linux amd64 image to `ghcr.io/ectobase/machine-controller-manager-provider-ectobase` after verification. Configure the seed to pull the published image before installing the extension.

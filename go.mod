@@ -1,4 +1,4 @@
-module github.com/christianhuening/machine-controller-manager-provider-ectobase
+module github.com/ectobase/machine-controller-manager-provider-ectobase
 
 go 1.27.4
 
