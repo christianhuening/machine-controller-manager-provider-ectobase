@@ -81,7 +81,7 @@ type releaseFixture struct {
 
 func provision(t *testing.T) *releaseFixture {
 	t.Helper()
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	store := registry{}
 	d := driver.WithClients(c, availableNetwork, store)
 	req := request()

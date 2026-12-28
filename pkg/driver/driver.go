@@ -68,6 +68,17 @@ func (d *Driver) GetMachineStatus(ctx context.Context, r *mcm.GetMachineStatusRe
 	if vm.DeletionTimestamp != nil {
 		return nil, status.Error(codes.Unavailable, "central Machine is terminating")
 	}
+	// MCM can adopt this VM after losing a CreateMachine response.
+	// Established and deleting Machines still need status during recovery.
+	if r.Machine.Spec.ProviderID == "" && r.Machine.DeletionTimestamp == nil {
+		creds, err := provider.Bootstrap(r.Secret)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if err := scope.plan(owner, creds).adopt(ctx, vm); err != nil {
+			return nil, err
+		}
+	}
 	return &mcm.GetMachineStatusResponse{NodeName: vm.Name, ProviderID: provider.ID(vm.Namespace, vm.Name, vm.Labels[provider.UIDLabel])}, nil
 }
 
