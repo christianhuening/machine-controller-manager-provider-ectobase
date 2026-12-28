@@ -81,7 +81,7 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	if err := scope.ensureVolume(ctx, owner, meta, root); err != nil {
 		return nil, err
 	}
-	ref, err := scope.bootstrapSource(ctx, owner, creds.Repository)
+	ref, _, err := scope.bootstrapSource(ctx, owner, creds.Repository)
 	if err != nil {
 		return nil, err
 	}
@@ -123,21 +123,21 @@ type disk struct {
 	size                    resource.Quantity
 }
 
-func (s *scope) bootstrapSource(ctx context.Context, owner provider.Identity, repo string) (string, error) {
+func (s *scope) bootstrapSource(ctx context.Context, owner provider.Identity, repo string) (string, *storage.Volume, error) {
 	v, err := s.client.StorageV1alpha1().Volumes(s.ns).Get(ctx, owner.VolumeName("bootstrap"), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return "", nil
+		return "", nil, nil
 	}
 	if err != nil {
-		return "", centralError(err, "checking bootstrap Volume")
+		return "", nil, centralError(err, "checking bootstrap Volume")
 	}
 	if owner.Owns(v.Labels) && v.Spec.Source != nil && v.Spec.Source.Image != nil {
 		ref := v.Spec.Source.Image.Reference
 		if _, err := ociref.Parse(ref); err == nil && strings.HasPrefix(ref, repo+"@sha256:") {
-			return ref, nil
+			return ref, v, nil
 		}
 	}
-	return "", status.Error(codes.AlreadyExists, "incompatible bootstrap Volume")
+	return "", nil, status.Error(codes.AlreadyExists, "incompatible bootstrap Volume")
 }
 
 func (s *scope) ensureVolume(ctx context.Context, owner provider.Identity, meta metav1.ObjectMeta, d disk) error {

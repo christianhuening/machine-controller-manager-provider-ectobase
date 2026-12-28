@@ -43,16 +43,34 @@ func (d *Driver) DeleteMachine(ctx context.Context, r *mcm.DeleteMachineRequest)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	machines := scope.client.ComputeV1alpha1().Machines(scope.ns)
-	volumes := scope.client.StorageV1alpha1().Volumes(scope.ns)
-	if err := remove(ctx, machines, owner, owner.Name, nil); err != nil {
+	if err := remove(ctx, machines, owner, releaseTarget{name: owner.Name}); err != nil {
 		return nil, err
 	}
 
+	if err := scope.releaseDisks(ctx, owner, store, creds.Repository); err != nil {
+		return nil, err
+	}
+	return &mcm.DeleteMachineResponse{}, nil
+}
+
+func (s *scope) releaseDisks(ctx context.Context, owner provider.Identity, store Bootstrap, repo string) error {
+	machines := s.client.ComputeV1alpha1().Machines(s.ns)
+	volumes := s.client.StorageV1alpha1().Volumes(s.ns)
 	// Keep the disks discoverable in ListMachines until the registry has
 	// accepted cleanup, even when MCM is collecting an orphan.
-	source, err := scope.bootstrapSource(ctx, owner, creds.Repository)
+	// Capture both disk identities, including absence, before registry I/O.
+	// A new disk can carry the same labels, but has a different Central UID.
+	root, err := volumes.Get(ctx, owner.VolumeName("root"), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		root = nil
+	} else if err != nil {
+		return centralError(err, "checking root Volume")
+	} else if !owner.Owns(root.Labels) {
+		return checkReplacement(root, owner, root.Name)
+	}
+	source, bootstrap, err := s.bootstrapSource(ctx, owner, repo)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Central assigns disk holders separately. A same-name replacement
 	// may already reference our disks before it appears as their holder.
@@ -67,22 +85,29 @@ func (d *Driver) DeleteMachine(ctx context.Context, r *mcm.DeleteMachineRequest)
 		return confirmRelease(ctx, machines, owner, owner.Name)
 	}
 	if err := checkReleased(); err != nil {
-		return nil, err
+		return err
 	}
 	if err := store.Delete(ctx, owner, source); err != nil {
-		return nil, status.Error(codes.Unavailable, "removing bootstrap manifest")
+		return status.Error(codes.Unavailable, "removing bootstrap manifest")
 	}
-	for _, role := range []string{"bootstrap", "root"} {
+	releaseDisk := func(role string, before *storage.Volume) error {
 		name := owner.VolumeName(role)
-		if err := remove(ctx, volumes, owner, name, checkReleased); err != nil {
-			return nil, err
+		if before != nil {
+			target := releaseTarget{name: name, uid: before.UID, beforeDelete: checkReleased}
+			if err := remove(ctx, volumes, owner, target); err != nil {
+				return err
+			}
 		}
 		released = append(released, name)
+		return nil
 	}
-	if err := checkReleased(); err != nil {
-		return nil, err
+	if err := releaseDisk("bootstrap", bootstrap); err != nil {
+		return err
 	}
-	return &mcm.DeleteMachineResponse{}, nil
+	if err := releaseDisk("root", root); err != nil {
+		return err
+	}
+	return checkReleased()
 }
 
 type resources[T metav1.Object] interface {
@@ -104,10 +129,16 @@ func confirmRelease[T metav1.Object](ctx context.Context, c resources[T], owner 
 	return checkReplacement(obj, owner, name)
 }
 
+type releaseTarget struct {
+	name         string
+	uid          types.UID
+	beforeDelete func() error
+}
+
 // A successful DELETE can leave finalizers running. Only a fresh read
 // can confirm release. Never issue a second DELETE after acceptance.
-func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider.Identity, name string, beforeDelete func() error) error {
-	var observed types.UID
+func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider.Identity, target releaseTarget) error {
+	name, observed := target.name, target.uid
 	var conflictedVersion string
 	accepted := false
 	for ctx.Err() == nil {
@@ -133,8 +164,8 @@ func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider
 			if conflictedVersion != "" && conflictedVersion == rv {
 				return status.Error(codes.Aborted, "conflict deleting "+name)
 			}
-			if beforeDelete != nil {
-				if err := beforeDelete(); err != nil {
+			if target.beforeDelete != nil {
+				if err := target.beforeDelete(); err != nil {
 					return err
 				}
 			}

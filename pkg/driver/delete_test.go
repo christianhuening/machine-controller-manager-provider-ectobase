@@ -21,6 +21,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/driver"
+	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 // MCM records a failed operation on any retryable error. A normal delay in
@@ -70,11 +71,12 @@ func TestDeleteWaitsForFinalizersWithoutReportingFailure(t *testing.T) {
 }
 
 type releaseFixture struct {
-	client  *fake.Clientset
-	store   registry
-	driver  *driver.Driver
-	request *mcm.DeleteMachineRequest
-	vm      *compute.Machine
+	client          *fake.Clientset
+	store           registry
+	driver          *driver.Driver
+	request         *mcm.DeleteMachineRequest
+	vm              *compute.Machine
+	root, bootstrap compute.MachineVolume
 }
 
 func provision(t *testing.T) *releaseFixture {
@@ -99,6 +101,7 @@ func provision(t *testing.T) *releaseFixture {
 		t.Fatal(err)
 	}
 	return &releaseFixture{client: c, store: store, driver: d, vm: vm,
+		root: vm.Spec.Volumes[0], bootstrap: vm.Spec.Volumes[1],
 		request: &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}}
 }
 
@@ -277,17 +280,17 @@ func TestReleaseProtectsDiskReferencedByLateReplacement(t *testing.T) {
 		t.Run(tc.when, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := provision(t)
-				root, bootstrap := f.vm.Spec.Volumes[0], f.vm.Spec.Volumes[1]
+
 				create := func() error {
 					replacement := f.vm.DeepCopy()
 					replacement.UID = "successor"
 					replacement.Labels = nil
-					replacement.Spec.Volumes = []compute.MachineVolume{root}
+					replacement.Spec.Volumes = []compute.MachineVolume{f.root}
 					return f.client.Tracker().Create(compute.SchemeGroupVersion.WithResource("machines"), replacement, replacement.Namespace)
 				}
 				volumes := f.client.StorageV1alpha1().Volumes("tenant")
 				if tc.conflict {
-					v, err := volumes.Get(t.Context(), root.VolumeRef.Name, metav1.GetOptions{})
+					v, err := volumes.Get(t.Context(), f.root.VolumeRef.Name, metav1.GetOptions{})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -309,10 +312,10 @@ func TestReleaseProtectsDiskReferencedByLateReplacement(t *testing.T) {
 						return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), v.Name, errors.New("changed status"))
 					})
 				} else {
-					f.duringRelease(t, bootstrap.VolumeRef.Name, create)
+					f.duringRelease(t, f.bootstrap.VolumeRef.Name, create)
 				}
 				err := f.remove(t.Context())
-				if _, getErr := volumes.Get(t.Context(), root.VolumeRef.Name, metav1.GetOptions{}); getErr != nil {
+				if _, getErr := volumes.Get(t.Context(), f.root.VolumeRef.Name, metav1.GetOptions{}); getErr != nil {
 					t.Fatal("deleted the replacement's root before Central marked it held")
 				}
 				wantCode(t, err, codes.FailedPrecondition)
@@ -329,13 +332,13 @@ func TestReleaseRequiresPreviouslyRemovedResourcesToStayGone(t *testing.T) {
 		t.Run(tc.what, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := provision(t)
-				root, bootstrap := f.vm.Spec.Volumes[0], f.vm.Spec.Volumes[1]
+
 				volumes := f.client.StorageV1alpha1().Volumes("tenant")
-				disk, err := volumes.Get(t.Context(), bootstrap.VolumeRef.Name, metav1.GetOptions{})
+				disk, err := volumes.Get(t.Context(), f.bootstrap.VolumeRef.Name, metav1.GetOptions{})
 				if err != nil {
 					t.Fatal(err)
 				}
-				f.duringRelease(t, root.VolumeRef.Name, func() error {
+				f.duringRelease(t, f.root.VolumeRef.Name, func() error {
 					if tc.machine {
 						vm := f.vm.DeepCopy()
 						vm.UID = "recreated"
@@ -348,6 +351,71 @@ func TestReleaseRequiresPreviouslyRemovedResourcesToStayGone(t *testing.T) {
 				})
 				wantCode(t, f.remove(t.Context()), codes.Aborted)
 			})
+		})
+	}
+}
+
+type updatingRegistry struct {
+	registry
+	afterDelete func()
+}
+
+func (s updatingRegistry) Delete(ctx context.Context, owner provider.Identity, source string) error {
+	if err := s.registry.Delete(ctx, owner, source); err != nil {
+		return err
+	}
+	s.afterDelete()
+	return nil
+}
+
+func TestReleaseRejectsVolumeRecreatedDuringManifestCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		role   string
+		absent bool
+	}{{"bootstrap", false}, {"root", false}, {"bootstrap", true}, {"root", true}} {
+		name := tc.role
+		if tc.absent {
+			name += " initially absent"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := provision(t)
+			ctx := t.Context()
+			volumes := f.client.StorageV1alpha1().Volumes("tenant")
+			diskName := f.bootstrap.VolumeRef.Name
+			if tc.role == "root" {
+				diskName = f.root.VolumeRef.Name
+			}
+			disk, err := volumes.Get(ctx, diskName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			disk.UID = "original-disk"
+			if _, err := volumes.Update(ctx, disk, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			remove := func() {
+				if err := volumes.Delete(ctx, diskName, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.absent {
+				remove()
+			}
+			store := updatingRegistry{f.store, func() {
+				if !tc.absent {
+					remove()
+				}
+				disk.UID = "new-disk"
+				if _, err := volumes.Create(ctx, disk, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			f.driver = driver.WithClients(f.client, availableNetwork, store)
+			err = f.remove(ctx)
+			if replacement, getErr := volumes.Get(ctx, diskName, metav1.GetOptions{}); getErr != nil || replacement.UID != "new-disk" {
+				t.Fatal("destroyed a new disk with matching ownership labels")
+			}
+			wantCode(t, err, codes.Aborted)
 		})
 	}
 }
