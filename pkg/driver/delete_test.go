@@ -27,49 +27,57 @@ import (
 // Central's finalizers must complete within one call during hibernation.
 func TestDeleteWaitsForFinalizersWithoutReportingFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, store, d, del := provision(t)
+		f := provision(t)
 		var pending atomic.Bool
 		deletes := 0
 		// Central accepts a DELETE and keeps serving the object while releasing
 		// the grant. Model this for the Machine and both Volumes.
-		c.PrependReactor("delete", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+		f.client.PrependReactor("delete", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
 			if pending.Load() {
 				t.Fatal("overlapping or repeated deletion")
 			}
 			name := a.(ktesting.DeleteAction).GetName()
 			gvr, ns := a.GetResource(), a.GetNamespace()
-			obj, err := c.Tracker().Get(gvr, ns, name)
+			obj, err := f.client.Tracker().Get(gvr, ns, name)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := obj.(*compute.Machine); ok && len(store) == 0 {
+			if _, ok := obj.(*compute.Machine); ok && len(f.store) == 0 {
 				t.Fatal("removed bootstrap before releasing Machine")
 			}
 			now := metav1.Now()
 			obj.(metav1.Object).SetDeletionTimestamp(&now)
-			if err := c.Tracker().Update(gvr, obj, ns); err != nil {
+			if err := f.client.Tracker().Update(gvr, obj, ns); err != nil {
 				t.Fatal(err)
 			}
 			pending.Store(true)
 			deletes++
 			time.AfterFunc(3*time.Second, func() {
 				pending.Store(false)
-				if err := c.Tracker().Delete(gvr, ns, name); err != nil {
+				if err := f.client.Tracker().Delete(gvr, ns, name); err != nil {
 					t.Error(err)
 				}
 			})
 			return true, nil, nil
 		})
-		if _, err := d.DeleteMachine(t.Context(), del); err != nil {
+		if err := f.remove(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if pending.Load() || deletes != 3 || len(store) != 0 {
+		if pending.Load() || deletes != 3 || len(f.store) != 0 {
 			t.Fatal("returned before all releases completed")
 		}
 	})
 }
 
-func provision(t *testing.T) (*fake.Clientset, registry, *driver.Driver, *mcm.DeleteMachineRequest) {
+type releaseFixture struct {
+	client  *fake.Clientset
+	store   registry
+	driver  *driver.Driver
+	request *mcm.DeleteMachineRequest
+	vm      *compute.Machine
+}
+
+func provision(t *testing.T) *releaseFixture {
 	t.Helper()
 	c := fake.NewSimpleClientset()
 	store := registry{}
@@ -80,7 +88,23 @@ func provision(t *testing.T) (*fake.Clientset, registry, *driver.Driver, *mcm.De
 		t.Fatal(err)
 	}
 	req.Machine.Spec.ProviderID = created.ProviderID
-	return c, store, d, &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
+	machines := c.ComputeV1alpha1().Machines("tenant")
+	vm, err := machines.Get(t.Context(), req.Machine.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.UID = "old-uid"
+	vm.ResourceVersion = "1"
+	if _, err := machines.Update(t.Context(), vm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return &releaseFixture{client: c, store: store, driver: d, vm: vm,
+		request: &mcm.DeleteMachineRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}}
+}
+
+func (f *releaseFixture) remove(ctx context.Context) error {
+	_, err := f.driver.DeleteMachine(ctx, f.request)
+	return err
 }
 
 func expectReleaseTimeout(t *testing.T, d *driver.Driver, del *mcm.DeleteMachineRequest) {
@@ -97,51 +121,41 @@ func expectReleaseTimeout(t *testing.T, d *driver.Driver, del *mcm.DeleteMachine
 
 func TestCancelWhileCentralIsTerminating(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, store, d, del := provision(t)
+		f := provision(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		calls := 0
-		c.PrependReactor("delete", "machines", func(ktesting.Action) (bool, runtime.Object, error) {
+		f.client.PrependReactor("delete", "machines", func(ktesting.Action) (bool, runtime.Object, error) {
 			calls++
 			time.AfterFunc(250*time.Millisecond, cancel)
 			return true, nil, nil
 		})
 		start := time.Now()
-		_, err := d.DeleteMachine(ctx, del)
+		err := f.remove(ctx)
 		wantCode(t, err, codes.Unavailable)
-		if time.Since(start) != 250*time.Millisecond || calls != 1 || len(store) != 1 {
+		if time.Since(start) != 250*time.Millisecond || calls != 1 || len(f.store) != 1 {
 			t.Fatal("cancellation did not stop the wait immediately after the accepted delete")
 		}
 	})
 }
 
 func TestReleaseRechecksMachineIdentity(t *testing.T) {
-	c, store, d, del := provision(t)
-	machines := c.ComputeV1alpha1().Machines("tenant")
-	vm, err := machines.Get(t.Context(), del.Machine.Name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	vm.UID = "old-uid"
-	if _, err := machines.Update(t.Context(), vm, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	c.PrependReactor("delete", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
+	f := provision(t)
+	f.client.PrependReactor("delete", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
 		// The original vanishes but the same name and labels are already present.
-		vm.UID = "different-uid"
-		return true, nil, c.Tracker().Update(a.GetResource(), vm, a.GetNamespace())
+		f.vm.UID = "different-uid"
+		return true, nil, f.client.Tracker().Update(a.GetResource(), f.vm, a.GetNamespace())
 	})
-	_, err = d.DeleteMachine(t.Context(), del)
-	wantCode(t, err, codes.Aborted)
-	if len(store) != 1 {
+	wantCode(t, f.remove(t.Context()), codes.Aborted)
+	if len(f.store) != 1 {
 		t.Fatal("removed bootstrap during ownership change")
 	}
 }
 
 func TestReleaseWaitsForDetachedDisksWithFreshPreconditions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, _, d, del := provision(t)
-		volumes := c.StorageV1alpha1().Volumes("tenant")
+		f := provision(t)
+		volumes := f.client.StorageV1alpha1().Volumes("tenant")
 		list, err := volumes.List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(list.Items) != 2 {
 			t.Fatalf("expected two volumes: %v", err)
@@ -163,65 +177,56 @@ func TestReleaseWaitsForDetachedDisksWithFreshPreconditions(t *testing.T) {
 				}
 			}
 		})
-		c.PrependReactor("delete", "volumes", func(a ktesting.Action) (bool, runtime.Object, error) {
+		f.client.PrependReactor("delete", "volumes", func(a ktesting.Action) (bool, runtime.Object, error) {
 			pre := a.(ktesting.DeleteAction).GetDeleteOptions().Preconditions
 			if pre == nil || pre.ResourceVersion == nil || *pre.ResourceVersion != "released" {
 				t.Fatal("deleted with stale holder information")
 			}
 			return false, nil, nil
 		})
-		if _, err := d.DeleteMachine(t.Context(), del); err != nil {
+		if err := f.remove(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	})
 }
 
 func TestReleaseRetriesStaleVersionForSameUIDOnly(t *testing.T) {
-	for _, scenario := range []string{"status update", "replacement", "owner changed", "same version"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		concurrentChange func(*compute.Machine)
+		retry            bool
+	}{
+		{"status update", func(vm *compute.Machine) { vm.ResourceVersion = "2" }, true},
+		{"replacement", func(vm *compute.Machine) { vm.UID = "successor"; vm.ResourceVersion = "2" }, false},
+		{"owner changed", func(vm *compute.Machine) { vm.Labels = nil; vm.ResourceVersion = "2" }, false},
+		{"same version", func(*compute.Machine) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				c, store, d, del := provision(t)
-				machines := c.ComputeV1alpha1().Machines("tenant")
-				vm, err := machines.Get(t.Context(), del.Machine.Name, metav1.GetOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				vm.UID = "old-uid"
-				vm.ResourceVersion = "1"
-				if _, err := machines.Update(t.Context(), vm, metav1.UpdateOptions{}); err != nil {
-					t.Fatal(err)
-				}
+				f := provision(t)
 				attempts := 0
-				c.PrependReactor("delete", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
+				f.client.PrependReactor("delete", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
 					attempts++
 					pre := a.(ktesting.DeleteAction).GetDeleteOptions().Preconditions
-					if pre == nil || pre.UID == nil || *pre.UID != "old-uid" || pre.ResourceVersion == nil || *pre.ResourceVersion != vm.ResourceVersion {
+					if pre == nil || pre.UID == nil || *pre.UID != "old-uid" || pre.ResourceVersion == nil || *pre.ResourceVersion != f.vm.ResourceVersion {
 						t.Fatal("missing or stale deletion preconditions")
 					}
 					if attempts > 1 {
 						return false, nil, nil
 					}
-					vm.ResourceVersion = "2"
-					switch scenario {
-					case "replacement":
-						vm.UID = "successor"
-					case "owner changed":
-						vm.Labels = nil
-					case "same version":
-						vm.ResourceVersion = "1"
-					}
-					if err := c.Tracker().Update(a.GetResource(), vm, a.GetNamespace()); err != nil {
+					tc.concurrentChange(f.vm)
+					if err := f.client.Tracker().Update(a.GetResource(), f.vm, a.GetNamespace()); err != nil {
 						t.Fatal(err)
 					}
-					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), vm.Name, errors.New("changed status"))
+					return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), f.vm.Name, errors.New("changed status"))
 				})
-				_, err = d.DeleteMachine(t.Context(), del)
-				if scenario != "status update" {
+				err := f.remove(t.Context())
+				if !tc.retry {
 					wantCode(t, err, codes.Aborted)
-					if attempts != 1 || len(store) != 1 {
+					if attempts != 1 || len(f.store) != 1 {
 						t.Fatal("retried deletion without a safe version change")
 					}
-				} else if err != nil || attempts != 2 || len(store) != 0 {
+				} else if err != nil || attempts != 2 || len(f.store) != 0 {
 					t.Fatalf("did not finish after concurrent status change: %v", err)
 				}
 			})
@@ -230,17 +235,119 @@ func TestReleaseRetriesStaleVersionForSameUIDOnly(t *testing.T) {
 }
 
 func TestReleaseUsesASharedDeadline(t *testing.T) {
-	c, _, d, del := provision(t)
+	f := provision(t)
 	// Spend part of the budget waiting for the Machine. A blocked Volume
 	// must not start a second full wait.
-	c.PrependReactor("delete", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
+	f.client.PrependReactor("delete", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
 		time.AfterFunc(75*time.Second, func() {
-			if err := c.Tracker().Delete(a.GetResource(), a.GetNamespace(), del.Machine.Name); err != nil {
+			if err := f.client.Tracker().Delete(a.GetResource(), a.GetNamespace(), f.request.Machine.Name); err != nil {
 				t.Error(err)
 			}
 		})
 		return true, nil, nil
 	})
-	c.PrependReactor("delete", "volumes", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, nil })
-	expectReleaseTimeout(t, d, del)
+	f.client.PrependReactor("delete", "volumes", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, nil })
+	expectReleaseTimeout(t, f.driver, f.request)
+}
+
+// Run a concurrent write while Central is still finalizing the selected disk.
+func (f *releaseFixture) duringRelease(t *testing.T, name string, write func() error) {
+	t.Helper()
+	f.client.PrependReactor("delete", "volumes", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.(ktesting.DeleteAction).GetName() != name {
+			return false, nil, nil
+		}
+		time.AfterFunc(250*time.Millisecond, func() {
+			if err := write(); err != nil {
+				t.Error(err)
+			}
+			if err := f.client.Tracker().Delete(a.GetResource(), a.GetNamespace(), name); err != nil {
+				t.Error(err)
+			}
+		})
+		return true, nil, nil
+	})
+}
+
+func TestReleaseProtectsDiskReferencedByLateReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		when     string
+		conflict bool
+	}{{"while waiting for bootstrap finalizers", false}, {"after a stale root DELETE", true}} {
+		t.Run(tc.when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := provision(t)
+				root, bootstrap := f.vm.Spec.Volumes[0], f.vm.Spec.Volumes[1]
+				create := func() error {
+					replacement := f.vm.DeepCopy()
+					replacement.UID = "successor"
+					replacement.Labels = nil
+					replacement.Spec.Volumes = []compute.MachineVolume{root}
+					return f.client.Tracker().Create(compute.SchemeGroupVersion.WithResource("machines"), replacement, replacement.Namespace)
+				}
+				volumes := f.client.StorageV1alpha1().Volumes("tenant")
+				if tc.conflict {
+					v, err := volumes.Get(t.Context(), root.VolumeRef.Name, metav1.GetOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					v.ResourceVersion = "1"
+					if _, err := volumes.Update(t.Context(), v, metav1.UpdateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					f.client.PrependReactor("delete", "volumes", func(a ktesting.Action) (bool, runtime.Object, error) {
+						if a.(ktesting.DeleteAction).GetName() != v.Name || v.ResourceVersion != "1" {
+							return false, nil, nil
+						}
+						if err := create(); err != nil {
+							t.Fatal(err)
+						}
+						v.ResourceVersion = "2"
+						if err := f.client.Tracker().Update(a.GetResource(), v, v.Namespace); err != nil {
+							t.Fatal(err)
+						}
+						return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), v.Name, errors.New("changed status"))
+					})
+				} else {
+					f.duringRelease(t, bootstrap.VolumeRef.Name, create)
+				}
+				err := f.remove(t.Context())
+				if _, getErr := volumes.Get(t.Context(), root.VolumeRef.Name, metav1.GetOptions{}); getErr != nil {
+					t.Fatal("deleted the replacement's root before Central marked it held")
+				}
+				wantCode(t, err, codes.FailedPrecondition)
+			})
+		})
+	}
+}
+
+func TestReleaseRequiresPreviouslyRemovedResourcesToStayGone(t *testing.T) {
+	for _, tc := range []struct {
+		what    string
+		machine bool
+	}{{"Machine", true}, {"bootstrap Volume", false}} {
+		t.Run(tc.what, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := provision(t)
+				root, bootstrap := f.vm.Spec.Volumes[0], f.vm.Spec.Volumes[1]
+				volumes := f.client.StorageV1alpha1().Volumes("tenant")
+				disk, err := volumes.Get(t.Context(), bootstrap.VolumeRef.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.duringRelease(t, root.VolumeRef.Name, func() error {
+					if tc.machine {
+						vm := f.vm.DeepCopy()
+						vm.UID = "recreated"
+						_, err := f.client.ComputeV1alpha1().Machines(vm.Namespace).Create(t.Context(), vm, metav1.CreateOptions{})
+						return err
+					}
+					disk.UID = "recreated"
+					_, err := volumes.Create(t.Context(), disk, metav1.CreateOptions{})
+					return err
+				})
+				wantCode(t, f.remove(t.Context()), codes.Aborted)
+			})
+		})
+	}
 }

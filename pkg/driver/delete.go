@@ -42,7 +42,9 @@ func (d *Driver) DeleteMachine(ctx context.Context, r *mcm.DeleteMachineRequest)
 	// time to finalize all three objects before asking MCM for another try.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	if err := remove(ctx, scope.client.ComputeV1alpha1().Machines(scope.ns), owner, owner.Name); err != nil {
+	machines := scope.client.ComputeV1alpha1().Machines(scope.ns)
+	volumes := scope.client.StorageV1alpha1().Volumes(scope.ns)
+	if err := remove(ctx, machines, owner, owner.Name, nil); err != nil {
 		return nil, err
 	}
 
@@ -52,13 +54,33 @@ func (d *Driver) DeleteMachine(ctx context.Context, r *mcm.DeleteMachineRequest)
 	if err != nil {
 		return nil, err
 	}
+	// Central assigns disk holders separately. A same-name replacement
+	// may already reference our disks before it appears as their holder.
+	// Recheck the Machine last, immediately before each destructive write.
+	var released []string
+	checkReleased := func() error {
+		for _, name := range released {
+			if err := confirmRelease(ctx, volumes, owner, name); err != nil {
+				return err
+			}
+		}
+		return confirmRelease(ctx, machines, owner, owner.Name)
+	}
+	if err := checkReleased(); err != nil {
+		return nil, err
+	}
 	if err := store.Delete(ctx, owner, source); err != nil {
 		return nil, status.Error(codes.Unavailable, "removing bootstrap manifest")
 	}
 	for _, role := range []string{"bootstrap", "root"} {
-		if err := remove(ctx, scope.client.StorageV1alpha1().Volumes(scope.ns), owner, owner.VolumeName(role)); err != nil {
+		name := owner.VolumeName(role)
+		if err := remove(ctx, volumes, owner, name, checkReleased); err != nil {
 			return nil, err
 		}
+		released = append(released, name)
+	}
+	if err := checkReleased(); err != nil {
+		return nil, err
 	}
 	return &mcm.DeleteMachineResponse{}, nil
 }
@@ -68,9 +90,23 @@ type resources[T metav1.Object] interface {
 	Delete(context.Context, string, metav1.DeleteOptions) error
 }
 
+func confirmRelease[T metav1.Object](ctx context.Context, c resources[T], owner provider.Identity, name string) error {
+	obj, err := c.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return centralError(err, "confirming release of "+name)
+	}
+	if owner.Owns(obj.GetLabels()) {
+		return status.Error(codes.Aborted, "resource reappeared during release of "+name)
+	}
+	return checkReplacement(obj, owner, name)
+}
+
 // A successful DELETE can leave finalizers running. Only a fresh read
 // can confirm release. Never issue a second DELETE after acceptance.
-func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider.Identity, name string) error {
+func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider.Identity, name string, beforeDelete func() error) error {
 	var observed types.UID
 	var conflictedVersion string
 	accepted := false
@@ -96,6 +132,11 @@ func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider
 			uid, rv := obj.GetUID(), obj.GetResourceVersion()
 			if conflictedVersion != "" && conflictedVersion == rv {
 				return status.Error(codes.Aborted, "conflict deleting "+name)
+			}
+			if beforeDelete != nil {
+				if err := beforeDelete(); err != nil {
+					return err
+				}
 			}
 			err := c.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
 			if err == nil || apierrors.IsNotFound(err) {
