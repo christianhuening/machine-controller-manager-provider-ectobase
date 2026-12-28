@@ -21,7 +21,7 @@ import (
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/errcode"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 type Store struct {

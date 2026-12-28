@@ -19,7 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest) (*mcm.CreateMachineResponse, error) {

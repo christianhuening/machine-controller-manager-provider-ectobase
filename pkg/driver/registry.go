@@ -11,8 +11,8 @@ import (
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/codes"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/status"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/internal/bootstrap"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/internal/bootstrap"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func (d *Driver) repository(creds *provider.BootstrapCredentials) (Bootstrap, error) {

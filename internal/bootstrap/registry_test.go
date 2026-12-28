@@ -14,8 +14,8 @@ import (
 	"github.com/ectobase/ectobase/pkg/ocidisk"
 	"github.com/google/go-containerregistry/pkg/registry"
 
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/internal/bootstrap"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/internal/bootstrap"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func privateRegistry(t *testing.T) (*bootstrap.Store, ocidisk.Options) {

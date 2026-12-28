@@ -1,5 +1,5 @@
 BINARY := machine-controller-manager-provider-ectobase
-IMAGE ?= ghcr.io/christianhuening/machine-controller-manager-provider-ectobase:dev
+IMAGE ?= ghcr.io/ectobase/machine-controller-manager-provider-ectobase:dev
 
 .PHONY: build test check simulator image
 build:
