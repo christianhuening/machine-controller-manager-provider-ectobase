@@ -136,14 +136,7 @@ func TestCreateResumesAfterDiskCreationAndLostReply(t *testing.T) {
 	c := testCentral()
 	req := request()
 	d := driver.WithClients(c, availableNetwork, registry{})
-	var first = true
-	c.PrependReactor("create", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
-		if first {
-			first = false
-			return true, nil, apierrors.NewServiceUnavailable("test failure")
-		}
-		return false, nil, nil
-	})
+	failFirstMachineCreate(c)
 	_, err := d.CreateMachine(ctx, req)
 	wantCode(t, err, codes.Unavailable)
 	for range 2 {
@@ -395,6 +388,7 @@ func TestRealClientUsesCurrentSecretAndRedactsFailures(t *testing.T) {
 	req := request()
 	req.Secret.Data["caBundle"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 	req.Secret.Data["endpoint"] = []byte(server.URL)
+	req.Machine.Spec.ProviderID = provider.ID("tenant", req.Machine.Name, string(req.Machine.UID))
 	d := driver.New()
 	get := &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
 	_, err := d.GetMachineStatus(t.Context(), get)

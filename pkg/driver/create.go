@@ -46,7 +46,7 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	if err != nil {
 		return nil, err
 	}
-	ns, name, uid, s := scope.ns, owner.Name, owner.UID, scope.spec
+
 	data := r.Secret.Data["userData"]
 	if len(data) == 0 || len(data) > 1<<20 {
 		return nil, status.Error(codes.InvalidArgument, "require resolved userData up to 1 MiB")
@@ -56,6 +56,35 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 			return nil, status.Error(codes.InvalidArgument, "unresolved MCM userData placeholder")
 		}
 	}
+	plan := scope.plan(owner, creds)
+	machines := scope.client.ComputeV1alpha1().Machines(scope.ns)
+	existingVM, err := machines.Get(ctx, owner.Name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		err = plan.create(ctx, store, data)
+	case err != nil:
+		err = centralError(err, "checking central Machine name")
+	default:
+		err = plan.adopt(ctx, existingVM)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &mcm.CreateMachineResponse{NodeName: owner.Name, ProviderID: provider.ID(scope.ns, owner.Name, owner.UID)}, nil
+}
+
+// A plan belongs to one create or adoption attempt. The desired objects
+// carry the first observed disk UIDs through publication and final checks.
+type machinePlan struct {
+	scope           *scope
+	owner           provider.Identity
+	vm              *compute.Machine
+	root, bootstrap *storage.Volume
+	repository      string
+}
+
+func (sc *scope) plan(owner provider.Identity, creds *provider.BootstrapCredentials) *machinePlan {
+	ns, name, uid, s := sc.ns, owner.Name, owner.UID, sc.spec
 	meta := metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{
 		provider.MachineLabel: name, provider.UIDLabel: uid, provider.ClusterLabel: s.ClusterID, provider.ZoneLabel: s.Zone, provider.RegionLabel: s.Region,
 	}}
@@ -69,96 +98,117 @@ func (d *Driver) CreateMachine(ctx context.Context, r *mcm.CreateMachineRequest)
 	for _, role := range []string{"root", "bootstrap"} {
 		vm.Spec.Volumes = append(vm.Spec.Volumes, compute.MachineVolume{Name: role, VolumeRef: compute.LocalObjectReference{Name: owner.VolumeName(role)}})
 	}
-	old, err := scope.client.ComputeV1alpha1().Machines(ns).Get(ctx, name, metav1.GetOptions{})
-	switch {
-	case apierrors.IsNotFound(err):
-		old = nil
-	case err != nil:
-		return nil, centralError(err, "checking central Machine name")
-	case !matchesMachine(owner, vm, old):
-		return nil, status.Error(codes.AlreadyExists, "incompatible central Machine")
-	}
-	if err := scope.checkNetwork(ctx); err != nil {
-		return nil, err
-	}
-	// The root is our durable record before publishing any bootstrap credentials.
-	root := disk{role: "root", image: s.Image, pullSecret: s.ImagePullSecret, size: s.RootSize}
-	rootVolume, err := scope.ensureVolume(ctx, owner, meta, root, old)
-	if err != nil {
-		return nil, err
-	}
-	ref, existing, err := scope.bootstrapSource(ctx, owner, creds.Repository)
-	if err != nil {
-		return nil, err
-	}
-	if ref == "" {
-		if old != nil {
-			return nil, status.Error(codes.FailedPrecondition, "existing Machine has no bootstrap Volume")
+	disk := func(role, image, pullSecret string, size resource.Quantity) *storage.Volume {
+		src := &storage.OCIImageSource{Reference: image}
+		if pullSecret != "" {
+			src.PullSecretRef = &storage.LocalObjectReference{Name: pullSecret}
 		}
-		ref, err = store.Publish(ctx, owner, data)
-		if err != nil {
-			return nil, status.Error(codes.Unavailable, "publishing config drive to private registry")
-		}
+		v := &storage.Volume{ObjectMeta: meta, Spec: storage.VolumeSpec{
+			VolumeClassRef: storage.LocalObjectReference{Name: s.VolumeClass},
+			Size:           size, Source: &storage.VolumeSource{Image: src},
+		}}
+		v.Name = owner.VolumeName(role)
+		return v
 	}
-	config := disk{role: "bootstrap", image: ref, pullSecret: creds.PullSecret, size: resource.MustParse("2Mi"), existing: existing}
-	configVolume, err := scope.ensureVolume(ctx, owner, meta, config, old)
-	if err != nil {
-		return nil, err
+	return &machinePlan{scope: sc, owner: owner, vm: vm, repository: creds.Repository,
+		root:      disk("root", s.Image, s.ImagePullSecret, s.RootSize),
+		bootstrap: disk("bootstrap", "", creds.PullSecret, resource.MustParse("2Mi")),
 	}
-	// The upload can outlast a disk or its ownership. Confirm both
-	// bindings before the final network check and Machine request.
-	for _, want := range []*storage.Volume{rootVolume, configVolume} {
-		live, err := scope.client.StorageV1alpha1().Volumes(ns).Get(ctx, want.Name, metav1.GetOptions{})
-		if err != nil {
-			return nil, centralError(err, "checking disk before Machine creation")
-		}
-		if err := checkVolume(owner, want, live, old); err != nil {
-			return nil, err
-		}
-	}
-	if err := scope.checkNetwork(ctx); err != nil {
-		return nil, err
-	}
-	if err := scope.requestMachine(ctx, owner, vm, old); err != nil {
-		return nil, err
-	}
-	return &mcm.CreateMachineResponse{NodeName: name, ProviderID: provider.ID(ns, name, uid)}, nil
 }
 
-func matchesMachine(owner provider.Identity, want, live *compute.Machine) bool {
-	return live.DeletionTimestamp == nil && owner.Owns(live.Labels) && equality.Semantic.DeepEqual(live.Spec, want.Spec)
-}
-
-// A retry after a lost response must confirm the same VM. Never issue a
-// new create under a Machine that disappeared during this attempt.
-func (s *scope) requestMachine(ctx context.Context, owner provider.Identity, want, old *compute.Machine) error {
-	machines := s.client.ComputeV1alpha1().Machines(s.ns)
-	if old == nil {
-		_, err := machines.Create(ctx, want, metav1.CreateOptions{})
-		if err == nil {
-			return nil
-		}
-		if !apierrors.IsAlreadyExists(err) {
-			return centralError(err, "creating central Machine")
+func (p *machinePlan) create(ctx context.Context, store Bootstrap, data []byte) error {
+	if err := p.scope.checkNetwork(ctx); err != nil {
+		return err
+	}
+	// Keep the root discoverable before publishing any credentials.
+	if err := p.ensureVolume(ctx, p.root); err != nil {
+		return err
+	}
+	ref, existing, err := p.scope.bootstrapSource(ctx, p.owner, p.repository)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		ref, err = store.Publish(ctx, p.owner, data)
+		if err != nil {
+			return status.Error(codes.Unavailable, "publishing config drive to private registry")
 		}
 	}
-	live, err := machines.Get(ctx, owner.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) || err == nil && old != nil && old.UID != live.UID {
+	p.bootstrap.Spec.Source.Image.Reference = ref
+	if existing == nil {
+		err = p.ensureVolume(ctx, p.bootstrap)
+	} else {
+		err = p.checkVolume(p.bootstrap, existing, nil)
+	}
+	if err != nil {
+		return err
+	}
+	if err := p.checkBindings(ctx, nil); err != nil {
+		return err
+	}
+	machines := p.scope.client.ComputeV1alpha1().Machines(p.scope.ns)
+	_, err = machines.Create(ctx, p.vm, metav1.CreateOptions{})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsAlreadyExists(err) {
+		return centralError(err, "creating central Machine")
+	}
+	vm, err := machines.Get(ctx, p.owner.Name, metav1.GetOptions{})
+	if err != nil {
+		return centralError(err, "reading Machine after create conflict")
+	}
+	return p.adopt(ctx, vm)
+}
+
+// Both a direct CreateMachine retry and MCM's initial GetMachineStatus
+// can adopt a VM. This path only reads Central. Never replace a missing
+// disk or republish user data beneath a live Machine.
+func (p *machinePlan) adopt(ctx context.Context, existingVM *compute.Machine) error {
+	if !p.matches(existingVM) {
+		return status.Error(codes.AlreadyExists, "incompatible central Machine")
+	}
+	root, err := p.scope.client.StorageV1alpha1().Volumes(p.scope.ns).Get(ctx, p.root.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return status.Error(codes.FailedPrecondition, "existing Machine has no root Volume")
+	}
+	if err != nil {
+		return centralError(err, "checking existing root Volume")
+	}
+	if err := p.checkVolume(p.root, root, existingVM); err != nil {
+		return err
+	}
+	ref, bootstrap, err := p.scope.bootstrapSource(ctx, p.owner, p.repository)
+	if err != nil {
+		return err
+	}
+	if bootstrap == nil {
+		return status.Error(codes.FailedPrecondition, "existing Machine has no bootstrap Volume")
+	}
+	if p.bootstrap.Spec.Source.Image.Reference == "" {
+		p.bootstrap.Spec.Source.Image.Reference = ref
+	}
+	if err := p.checkVolume(p.bootstrap, bootstrap, existingVM); err != nil {
+		return err
+	}
+	if err := p.checkBindings(ctx, existingVM); err != nil {
+		return err
+	}
+	live, err := p.scope.client.ComputeV1alpha1().Machines(p.scope.ns).Get(ctx, p.owner.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || (err == nil && existingVM.UID != live.UID) {
 		return status.Error(codes.Aborted, "central Machine changed during provisioning")
 	}
 	if err != nil {
 		return centralError(err, "confirming existing central Machine")
 	}
-	if !matchesMachine(owner, want, live) {
+	if !p.matches(live) {
 		return status.Error(codes.AlreadyExists, "incompatible central Machine")
 	}
 	return nil
 }
 
-type disk struct {
-	role, image, pullSecret string
-	size                    resource.Quantity
-	existing                *storage.Volume // The bootstrap disk that supplied a digest on retry.
+func (p *machinePlan) matches(live *compute.Machine) bool {
+	return live.DeletionTimestamp == nil && p.owner.Owns(live.Labels) && equality.Semantic.DeepEqual(live.Spec, p.vm.Spec)
 }
 
 func (s *scope) bootstrapSource(ctx context.Context, owner provider.Identity, repo string) (string, *storage.Volume, error) {
@@ -178,52 +228,58 @@ func (s *scope) bootstrapSource(ctx context.Context, owner provider.Identity, re
 	return "", nil, status.Error(codes.AlreadyExists, "incompatible bootstrap Volume")
 }
 
-func (s *scope) ensureVolume(ctx context.Context, owner provider.Identity, meta metav1.ObjectMeta, d disk, old *compute.Machine) (*storage.Volume, error) {
-	img := &storage.OCIImageSource{Reference: d.image}
-	if d.pullSecret != "" {
-		img.PullSecretRef = &storage.LocalObjectReference{Name: d.pullSecret}
+func (p *machinePlan) ensureVolume(ctx context.Context, want *storage.Volume) error {
+	volumes := p.scope.client.StorageV1alpha1().Volumes(p.scope.ns)
+	current, err := volumes.Create(ctx, want, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		current, err = volumes.Get(ctx, want.Name, metav1.GetOptions{})
 	}
-	v := &storage.Volume{ObjectMeta: meta, Spec: storage.VolumeSpec{
-		VolumeClassRef: storage.LocalObjectReference{Name: s.spec.VolumeClass},
-		Size:           d.size, Source: &storage.VolumeSource{Image: img},
-	}}
-	v.Name = owner.VolumeName(d.role)
-	current := d.existing
-	if current == nil {
-		volumes := s.client.StorageV1alpha1().Volumes(s.ns)
-		var err error
-		if old == nil {
-			current, err = volumes.Create(ctx, v, metav1.CreateOptions{})
-		}
-		if old != nil || apierrors.IsAlreadyExists(err) {
-			current, err = volumes.Get(ctx, v.Name, metav1.GetOptions{})
-			if old != nil && apierrors.IsNotFound(err) {
-				return nil, status.Error(codes.FailedPrecondition, "existing Machine has no "+d.role+" Volume")
-			}
-		}
-		if err != nil {
-			return nil, centralError(err, "preparing "+d.role+" Volume")
-		}
+	if err != nil {
+		return centralError(err, "preparing Volume "+want.Name)
 	}
-	// Retain the requested import, class and size along with the observed
-	// UID. Status and resourceVersion may legitimately change during import.
-	v.UID = current.UID
-	if err := checkVolume(owner, v, current, old); err != nil {
-		return nil, err
-	}
-	return v, nil
+	return p.checkVolume(want, current, nil)
 }
 
-func checkVolume(owner provider.Identity, want, live *storage.Volume, old *compute.Machine) error {
+// Publication and concurrent imports can outlast the first observation.
+// Check both disks again immediately before the final network check.
+func (p *machinePlan) checkBindings(ctx context.Context, existingVM *compute.Machine) error {
+	volumes := p.scope.client.StorageV1alpha1().Volumes(p.scope.ns)
+	for _, want := range []*storage.Volume{p.root, p.bootstrap} {
+		live, err := volumes.Get(ctx, want.Name, metav1.GetOptions{})
+		if err != nil {
+			return centralError(err, "confirming disk before Machine handoff")
+		}
+		if err := p.checkVolume(want, live, existingVM); err != nil {
+			return err
+		}
+	}
+	return p.scope.checkNetwork(ctx)
+}
+
+func (p *machinePlan) checkVolume(want, live *storage.Volume, existingVM *compute.Machine) error {
+	if want.UID == "" {
+		want.UID = live.UID
+	}
 	if live.UID == "" || live.UID != want.UID || live.Namespace != want.Namespace || live.Name != want.Name {
 		return status.Error(codes.Aborted, "disk identity changed during provisioning")
 	}
-	if live.DeletionTimestamp != nil || !owner.Owns(live.Labels) || live.Spec.VolumeClassRef != want.Spec.VolumeClassRef ||
-		live.Spec.Size.Cmp(want.Spec.Size) != 0 || !equality.Semantic.DeepEqual(live.Spec.Source, want.Spec.Source) {
+	if live.DeletionTimestamp != nil || !p.owner.Owns(live.Labels) || !equality.Semantic.DeepEqual(effectiveSpec(live.Spec), effectiveSpec(want.Spec)) {
 		return status.Error(codes.AlreadyExists, "incompatible Volume "+want.Name)
 	}
-	if holder := live.Status.Holder; holder != nil && (old == nil || old.UID == "" || holder.UID != old.UID || holder.Name != old.Name) {
+	if holder := live.Status.Holder; holder != nil && (existingVM == nil || existingVM.UID == "" || holder.UID != existingVM.UID || holder.Name != existingVM.Name) {
 		return status.Error(codes.FailedPrecondition, "disk held by another central Machine")
 	}
 	return nil
+}
+
+// Central's default mode is SingleWriter. Absent and empty pool selectors
+// both allow placement in any compatible pool.
+func effectiveSpec(spec storage.VolumeSpec) storage.VolumeSpec {
+	if spec.AccessMode == "" {
+		spec.AccessMode = storage.AccessModeSingleWriter
+	}
+	if sel := spec.VolumePoolSelector; sel != nil && len(sel.MatchLabels) == 0 && len(sel.MatchExpressions) == 0 {
+		spec.VolumePoolSelector = nil
+	}
+	return spec
 }

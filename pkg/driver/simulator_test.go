@@ -127,8 +127,12 @@ func TestCentralSimulator(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected a running simulated machine, got %q: %v", vm.Status.State, err)
 	}
-	// A delayed reply may send MCM back through creation after Central
-	// already holds both disks. The live VM must remain the same.
+	// After a lost reply MCM checks status first. Exercise that read-only
+	// adoption path and a direct create retry against a live disk holder.
+	adopted, err := d.GetMachineStatus(ctx, &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
+	if err != nil || adopted.ProviderID != state.ProviderID {
+		t.Fatalf("status-first adoption of running VM: %v", err)
+	}
 	retry, err := d.CreateMachine(ctx, req)
 	if err != nil || retry.ProviderID != state.ProviderID {
 		t.Fatalf("retry of running VM: %v", err)

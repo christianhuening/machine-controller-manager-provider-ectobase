@@ -143,6 +143,13 @@ func TestCreateChecksBothDiskBindingsBeforeVM(t *testing.T) {
 		{"terminating", func(v *storage.Volume) { v.DeletionTimestamp = new(metav1.Now()) }, codes.AlreadyExists},
 		{"lost ownership", func(v *storage.Volume) { v.Labels = nil }, codes.AlreadyExists},
 		{"different class", func(v *storage.Volume) { v.Spec.VolumeClassRef.Name = "other" }, codes.AlreadyExists},
+		{"different pool selector", func(v *storage.Volume) {
+			v.Spec.VolumePoolSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "restricted"}}
+		}, codes.AlreadyExists},
+		{"storage defaults", func(v *storage.Volume) {
+			v.Spec.AccessMode = storage.AccessModeSingleWriter
+			v.Spec.VolumePoolSelector = &metav1.LabelSelector{}
+		}, codes.OK},
 		{"resized", func(v *storage.Volume) { v.Spec.Size = resource.MustParse("100Gi") }, codes.AlreadyExists},
 		{"changed pull secret", func(v *storage.Volume) { v.Spec.Source.Image.PullSecretRef.Name = "other" }, codes.AlreadyExists},
 		{"foreign holder", func(v *storage.Volume) { v.Status.Holder = &storage.VolumeHolder{Name: "other", UID: "other-uid"} }, codes.FailedPrecondition},
@@ -169,18 +176,22 @@ func TestCreateChecksBothDiskBindingsBeforeVM(t *testing.T) {
 	}
 }
 
+func failFirstMachineCreate(c *fake.Clientset) {
+	var first = true
+	c.PrependReactor("create", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if first {
+			first = false
+			return true, nil, apierrors.NewServiceUnavailable("test failure")
+		}
+		return false, nil, nil
+	})
+}
+
 func TestCreateRejectsDiskReplacementOnRetry(t *testing.T) {
 	for _, role := range []string{"root", "bootstrap"} {
 		t.Run(role, func(t *testing.T) {
 			c := testCentral()
-			failOnce := true
-			c.PrependReactor("create", "machines", func(ktesting.Action) (bool, runtime.Object, error) {
-				if failOnce {
-					failOnce = false
-					return true, nil, apierrors.NewServiceUnavailable("test failure")
-				}
-				return false, nil, nil
-			})
+			failFirstMachineCreate(c)
 			d := driver.WithClients(c, availableNetwork, registry{})
 			req := request()
 			_, err := d.CreateMachine(t.Context(), req)
@@ -268,22 +279,97 @@ func TestCreateRetryDoesNotResurrectVanishedVM(t *testing.T) {
 	if _, err := d.CreateMachine(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	vanished := false
 	c.PrependReactor("get", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
-		if vanished {
+		machines := c.Tracker()
+		vm, err := machines.Get(a.GetResource(), a.GetNamespace(), req.Machine.Name)
+		if err != nil {
 			return false, nil, nil
 		}
-		handled, obj, err := ktesting.ObjectReaction(c.Tracker())(a)
-		if err != nil {
+		if err := machines.Delete(a.GetResource(), a.GetNamespace(), req.Machine.Name); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Tracker().Delete(a.GetResource(), a.GetNamespace(), req.Machine.Name); err != nil {
-			t.Fatal(err)
-		}
-		vanished = true
-		return handled, obj, nil
+		return true, vm, nil
 	})
 	_, err := d.CreateMachine(ctx, req)
 	wantCode(t, err, codes.Aborted)
 	checkDiskOnlyAttempt(t, d, c, req)
+}
+
+// MCM adopts an existing Machine on GetMachineStatus success before it ever
+// retries CreateMachine. Those checks must have no provisioning side effects.
+func TestStatusValidatesDisksBeforeAdoptionOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*storage.Volume)
+		code   codes.Code
+	}{
+		{"foreign", func(v *storage.Volume) { v.Labels = nil }, codes.AlreadyExists},
+		{"terminating", func(v *storage.Volume) { v.DeletionTimestamp = new(metav1.Now()) }, codes.AlreadyExists},
+		{"other holder", func(v *storage.Volume) { v.Status.Holder = &storage.VolumeHolder{Name: "other", UID: "other-uid"} }, codes.FailedPrecondition},
+		{"missing", nil, codes.FailedPrecondition},
+	} {
+		for _, role := range []string{"root", "bootstrap"} {
+			t.Run(role+"/"+tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				c := testCentral()
+				req := request()
+				store := registry{}
+				d := driver.WithClients(c, availableNetwork, store)
+				result, err := d.CreateMachine(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				owner := provider.Identity{Name: req.Machine.Name, UID: string(req.Machine.UID), ClusterID: "shoot-uid"}
+				volumes := c.StorageV1alpha1().Volumes("tenant")
+				v, err := volumes.Get(ctx, owner.VolumeName(role), metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.change == nil {
+					err = volumes.Delete(ctx, v.Name, metav1.DeleteOptions{})
+				} else {
+					tc.change(v)
+					_, err = volumes.Update(ctx, v, metav1.UpdateOptions{})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				delete(store, owner.UID)
+				c.ClearActions()
+				get := &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret}
+				_, err = d.GetMachineStatus(ctx, get)
+				wantCode(t, err, tc.code)
+				// An established or deleting worker must still be discoverable for cleanup.
+				req.Machine.Spec.ProviderID = result.ProviderID
+				if _, err := d.GetMachineStatus(ctx, get); err != nil {
+					t.Fatal(err)
+				}
+				req.Machine.Spec.ProviderID = ""
+				req.Machine.DeletionTimestamp = new(metav1.Now())
+				if _, err := d.GetMachineStatus(ctx, get); err != nil {
+					t.Fatal(err)
+				}
+				if len(store) != 0 {
+					t.Fatal("status published user data")
+				}
+				for _, a := range c.Actions() {
+					if a.GetVerb() != "get" {
+						t.Fatalf("status performed %s", a.GetVerb())
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestAdoptionRejectsReplacedVolume(t *testing.T) {
+	c := testCentral()
+	req := request()
+	d := driver.WithClients(c, availableNetwork, registry{})
+	if _, err := d.CreateMachine(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	changeDiskAfterResponse(t, c, "get", "bootstrap", func(v *storage.Volume) { v.UID = "successor" })
+	_, err := d.GetMachineStatus(t.Context(), &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
+	wantCode(t, err, codes.Aborted)
 }
