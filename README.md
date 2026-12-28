@@ -41,7 +41,7 @@ kubectl --context central -n "$TENANT" get machines.compute.ectobase.dev,volumes
 ```
 
 - **No disks**. Check API permissions, CA certificates, private registry access, allowed hosts and free space in the sidecar's writable memory-backed `/tmp`. Allow at least 64 MiB for concurrent creates.
-- **Provisioning**. Check Volume conditions, disk size, pull Secret access and pool compatibility with the chosen cells. A Running VM with no Node points to guest bootstrap, hostname, or connectivity.
+- **Provisioning**. Check Volume conditions, disk size, pull Secret access and pool compatibility with the chosen cells. For a [disk identity or holder error](docs/design.md#disk-identity-during-provisioning), compare the original VM and disk UIDs with the live holder. Keep the provider as the only writer of generated disk names. A Running VM with no Node points to guest bootstrap, hostname, or connectivity.
 - **Deleting**. The driver [waits up to two minutes per call](docs/design.md#deletion-during-scale-down) for normal finalization. It waits for central to release the VM, checks that both the registry tag and the digest from the bootstrap Volume have disappeared, then deletes its own disks. MCM also discovers disk-only attempts. Do not strip finalizers or edit identity labels. After a force deletion, compare tags and managed resources with current MCM identities before manual cleanup. Apply registry retention and garbage collection to reclaim unreferenced blobs. See [native bootstrap follow-up](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/1).
 
 ## Development

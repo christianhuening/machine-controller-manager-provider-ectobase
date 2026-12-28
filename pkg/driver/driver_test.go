@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/driver"
@@ -62,7 +63,7 @@ func wantCode(t *testing.T, err error, want codes.Code) {
 }
 
 func TestGetMachineStatusConfirmsAbsence(t *testing.T) {
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	d := driver.WithClients(c, availableNetwork, nil)
 	req := request()
 	_, err := d.GetMachineStatus(context.Background(), &mcm.GetMachineStatusRequest{Machine: req.Machine, MachineClass: req.MachineClass, Secret: req.Secret})
@@ -81,7 +82,7 @@ func (s registry) Delete(_ context.Context, owner provider.Identity, source stri
 }
 
 func TestCreateBootsFromRootWithPrivateConfigDrive(t *testing.T) {
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	store := registry{}
 	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
@@ -132,7 +133,7 @@ func TestCreateBootsFromRootWithPrivateConfigDrive(t *testing.T) {
 
 func TestCreateResumesAfterDiskCreationAndLostReply(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	req := request()
 	d := driver.WithClients(c, availableNetwork, registry{})
 	var first = true
@@ -189,7 +190,7 @@ func TestInvalidInputNeverCreatesInfrastructure(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			c := fake.NewSimpleClientset()
+			c := testCentral()
 			store := registry{}
 			req := request()
 			test.change(req)
@@ -204,7 +205,7 @@ func TestInvalidInputNeverCreatesInfrastructure(t *testing.T) {
 
 func TestStatusUsesOriginalIdentityAcrossSeedRestoreButRejectsCollisions(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	d := driver.WithClients(c, availableNetwork, registry{})
 	req := request()
 	created, err := d.CreateMachine(ctx, req)
@@ -229,7 +230,7 @@ func TestStatusUsesOriginalIdentityAcrossSeedRestoreButRejectsCollisions(t *test
 }
 
 func TestOrphanListKeepsDiskOnlyAttemptsVisibleAndFiltersOtherShoots(t *testing.T) {
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	ctx := t.Context()
 	d := driver.WithClients(c, availableNetwork, registry{})
 	req := request()
@@ -259,7 +260,7 @@ func TestOrphanListKeepsDiskOnlyAttemptsVisibleAndFiltersOtherShoots(t *testing.
 
 func TestOrphanDeletionWaitsForReleaseAndUsesUIDPreconditions(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	store := registry{}
 	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
@@ -312,7 +313,7 @@ func TestOrphanDeletionWaitsForReleaseAndUsesUIDPreconditions(t *testing.T) {
 }
 
 func TestAFullLengthMachineNameProducesValidDiskNames(t *testing.T) {
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	req := request()
 	req.Machine.Name = strings.Repeat("x", 63)
 	d := driver.WithClients(c, availableNetwork, registry{})
@@ -363,7 +364,7 @@ func TestNameCollisionCannotAdoptDeleteOrProvision(t *testing.T) {
 }
 
 func TestMCMOptionalOperationsDoNotBlockDrain(t *testing.T) {
-	var d mcm.Driver = driver.WithClients(fake.NewSimpleClientset(), availableNetwork, registry{})
+	var d mcm.Driver = driver.WithClients(testCentral(), availableNetwork, registry{})
 	_, err := d.InitializeMachine(t.Context(), &mcm.InitializeMachineRequest{})
 	wantCode(t, err, codes.Unimplemented)
 	resp, err := d.GetVolumeIDs(t.Context(), &mcm.GetVolumeIDsRequest{PVSpecs: []*v1.PersistentVolumeSpec{{PersistentVolumeSource: v1.PersistentVolumeSource{CSI: &v1.CSIPersistentVolumeSource{Driver: "other.example", VolumeHandle: "foreign"}}}}})
@@ -416,6 +417,7 @@ func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 	registry := privateRegistry(t)
 	var mu sync.Mutex
 	var objects []string
+	volumes := map[string]storage.Volume{}
 	central := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet && r.URL.Path == "/apis/evpn.ectobase.dev/v1alpha1/namespaces/tenant/networks/blue" {
@@ -428,6 +430,15 @@ func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodGet {
+			mu.Lock()
+			v, ok := volumes[r.URL.Path]
+			mu.Unlock()
+			if ok {
+				if err := json.NewEncoder(w).Encode(v); err != nil {
+					t.Error(err)
+				}
+				return
+			}
 			w.WriteHeader(404)
 			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","code":404,"reason":"NotFound"}`)
 			return
@@ -452,6 +463,11 @@ func TestProductionDriverPublishesBeforeRequestingVM(t *testing.T) {
 				t.Error("volume must contain an image source")
 				return
 			}
+			volume.UID = types.UID("server-" + volume.Name)
+			mu.Lock()
+			volumes[r.URL.Path+"/"+volume.Name] = volume
+			mu.Unlock()
+			raw, _ = json.Marshal(volume)
 			ref := volume.Spec.Source.Image.Reference
 			if strings.Contains(ref, "/bootstrap@") {
 				if _, err := ocidisk.Resolve(ctx, ref, "", ocidisk.Options{Client: registry.Client(), Auth: &ocidisk.Auth{Username: "reader", Password: "pull-only"}}); err != nil {
@@ -500,7 +516,7 @@ func TestCentralCredentialsStayOnTheSelectedOrigin(t *testing.T) {
 
 func TestOrphanCleanupSurvivesAReplacementWithTheSameName(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	store := registry{}
 	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
@@ -560,7 +576,7 @@ func (unavailableStore) Delete(context.Context, provider.Identity, string) error
 
 func TestRegistryFailureKeepsOrphanDiscoverableUntilCleanup(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	store := registry{}
 	d := driver.WithClients(c, availableNetwork, store)
 	req := request()
@@ -601,7 +617,7 @@ func TestRegistryFailureKeepsOrphanDiscoverableUntilCleanup(t *testing.T) {
 }
 
 func TestInterruptedProvisioningAlwaysHasADiscoverableRoot(t *testing.T) {
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	req := request()
 	d := driver.WithClients(c, availableNetwork, unavailableStore{})
 	_, err := d.CreateMachine(t.Context(), req)
@@ -625,13 +641,13 @@ func TestInterruptedProvisioningAlwaysHasADiscoverableRoot(t *testing.T) {
 func TestPlacementMustMatchReportedZone(t *testing.T) {
 	req := request()
 	req.MachineClass.ProviderSpec.Raw = bytes.Replace(req.MachineClass.ProviderSpec.Raw, []byte(`"zone":"zone-a"`), []byte(`"topology.kubernetes.io/zone":"other"`), 1)
-	_, err := driver.WithClients(fake.NewSimpleClientset(), availableNetwork, registry{}).CreateMachine(t.Context(), req)
+	_, err := driver.WithClients(testCentral(), availableNetwork, registry{}).CreateMachine(t.Context(), req)
 	wantCode(t, err, codes.InvalidArgument)
 }
 
 func TestHeldVolumePreventsCompletion(t *testing.T) {
 	ctx := t.Context()
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	req := request()
 	d := driver.WithClients(c, availableNetwork, registry{})
 	if _, err := d.CreateMachine(ctx, req); err != nil {
@@ -680,7 +696,7 @@ func privateRegistry(t *testing.T) *httptest.Server {
 }
 
 func TestClassWithoutPinnedNetworkCannotCreate(t *testing.T) {
-	c := fake.NewSimpleClientset()
+	c := testCentral()
 	req := request()
 	req.MachineClass.ProviderSpec.Raw = bytes.ReplaceAll(req.MachineClass.ProviderSpec.Raw, []byte(`"networkUID":"network-uid",`), nil)
 	_, err := driver.WithClients(c, availableNetwork, registry{}).CreateMachine(t.Context(), req)
@@ -698,7 +714,7 @@ func availableNetwork(_ context.Context, ns, name string) (*evpn.Network, error)
 func TestCreateRequiresTheOriginalNetworkAtBothWrites(t *testing.T) {
 	for _, scenario := range []string{"replaced", "missing", "deleting", "no-vni", "no-mtu", "unready", "replaced-after-import"} {
 		t.Run(scenario, func(t *testing.T) {
-			c := fake.NewSimpleClientset()
+			c := testCentral()
 			store := registry{}
 			calls := 0
 			get := func(ctx context.Context, ns, name string) (*evpn.Network, error) {

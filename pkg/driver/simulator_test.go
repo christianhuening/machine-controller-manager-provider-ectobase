@@ -127,6 +127,16 @@ func TestCentralSimulator(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected a running simulated machine, got %q: %v", vm.Status.State, err)
 	}
+	// A delayed reply may send MCM back through creation after Central
+	// already holds both disks. The live VM must remain the same.
+	retry, err := d.CreateMachine(ctx, req)
+	if err != nil || retry.ProviderID != state.ProviderID {
+		t.Fatalf("retry of running VM: %v", err)
+	}
+	current, err := c.ComputeV1alpha1().Machines(vm.Namespace).Get(ctx, vm.Name, metav1.GetOptions{})
+	if err != nil || current.UID != vm.UID {
+		t.Fatalf("running VM changed after retry: %v", err)
+	}
 	// Check the actual reference carried by Central with the read-only reader.
 	// The simulated storage backend itself models the wait without downloading.
 	config, err := c.StorageV1alpha1().Volumes("tenant-a").Get(ctx, vm.Spec.Volumes[1].VolumeRef.Name, metav1.GetOptions{})
