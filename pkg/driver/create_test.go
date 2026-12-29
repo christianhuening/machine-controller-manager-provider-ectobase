@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/client-go/clientset/versioned/fake"
 	mcm "github.com/gardener/machine-controller-manager/pkg/util/provider/driver"
@@ -26,12 +27,21 @@ import (
 // Assign UIDs as Central would. The client-go tracker normally leaves them empty.
 func testCentral() *fake.Clientset {
 	c := fake.NewSimpleClientset()
-	serial := 0
+	volumeSerial := 0
 	c.PrependReactor("create", "volumes", func(a ktesting.Action) (bool, runtime.Object, error) {
 		disk := a.(ktesting.CreateAction).GetObject().(*storage.Volume)
 		if disk.UID == "" {
-			serial++
-			disk.UID = types.UID(fmt.Sprintf("disk-%d", serial))
+			volumeSerial++
+			disk.UID = types.UID(fmt.Sprintf("disk-%d", volumeSerial))
+		}
+		return false, nil, nil
+	})
+	machineSerial := 0
+	c.PrependReactor("create", "machines", func(a ktesting.Action) (bool, runtime.Object, error) {
+		machine := a.(ktesting.CreateAction).GetObject().(*compute.Machine)
+		if machine.UID == "" {
+			machineSerial++
+			machine.UID = types.UID(fmt.Sprintf("machine-%d", machineSerial))
 		}
 		return false, nil, nil
 	})
