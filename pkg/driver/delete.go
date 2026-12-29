@@ -51,51 +51,52 @@ func (d *Driver) DeleteMachine(ctx context.Context, r *mcm.DeleteMachineRequest)
 	// time to finalize all three objects before asking MCM for another try.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	plan, err := newDeletionPlan(ctx, scope, owner, response.LastKnownState, response)
+	plan, err := newDeletionPlan(ctx, scope, owner, response)
+	if err != nil {
+		return failed(err)
+	}
+	// The bootstrap Volume can disappear while Central finalizes the Machine.
+	// Keep its validated digest for this call without persisting it in status.
+	source, err := bootstrapReference(plan.bootstrap.latest, owner, creds.Repository)
 	if err != nil {
 		return failed(err)
 	}
 	machines := scope.client.ComputeV1alpha1().Machines(scope.ns)
-	if err := remove(ctx, machines, owner, releaseTarget{
-		name: owner.Name, plan: plan, role: deletionMachine, beforeDelete: func() error { return plan.refresh(ctx) },
-	}); err != nil {
+	if err := remove(ctx, machines, plan, &plan.machine); err != nil {
 		return failed(err)
 	}
 
-	if err := scope.releaseDisks(ctx, owner, store, creds.Repository, plan); err != nil {
+	if err := plan.releaseDisks(ctx, store, creds.Repository, source); err != nil {
 		return failed(err)
 	}
 	return response, nil
 }
 
-func (s *scope) releaseDisks(ctx context.Context, owner provider.Identity, store Bootstrap, repo string, plan *deletionPlan) error {
-	volumes := s.client.StorageV1alpha1().Volumes(s.ns)
+func (plan *deletionPlan) releaseDisks(ctx context.Context, store Bootstrap, repo, source string) error {
+	volumes := plan.scope.client.StorageV1alpha1().Volumes(plan.scope.ns)
 	// Keep the disks discoverable in ListMachines until the registry has
 	// accepted cleanup, even when MCM is collecting an orphan. Revalidate all
-	// three persisted identities immediately before every destructive write.
+	// three identities before registry cleanup and each Central DELETE.
 	if err := plan.refresh(ctx); err != nil {
 		return err
 	}
-	source, err := bootstrapReference(plan.bootstrap, owner, repo)
+	currentSource, err := bootstrapReference(plan.bootstrap.latest, plan.owner, repo)
 	if err != nil {
 		return err
 	}
-	if err := store.Delete(ctx, owner, source); err != nil {
+	if currentSource != "" && currentSource != source {
+		return status.Error(codes.Aborted, "bootstrap source changed during release")
+	}
+	if err := store.Delete(ctx, plan.owner, source); err != nil {
 		return status.Error(codes.Unavailable, "removing bootstrap manifest")
 	}
-	releaseDisk := func(name string, role deletionRole) error {
-		if plan.identity(role).Absent {
-			return nil
+	for _, disk := range []*releaseTarget[*storage.Volume]{&plan.bootstrap, &plan.root} {
+		if disk.saved.Absent {
+			continue
 		}
-		return remove(ctx, volumes, owner, releaseTarget{
-			name: owner.VolumeName(name), plan: plan, role: role, beforeDelete: func() error { return plan.refresh(ctx) },
-		})
-	}
-	if err := releaseDisk("bootstrap", deletionBootstrap); err != nil {
-		return err
-	}
-	if err := releaseDisk("root", deletionRoot); err != nil {
-		return err
+		if err := remove(ctx, volumes, plan, disk); err != nil {
+			return err
+		}
 	}
 	return plan.refresh(ctx)
 }
@@ -105,15 +106,16 @@ type resources[T metav1.Object] interface {
 	Delete(context.Context, string, metav1.DeleteOptions) error
 }
 
-type releaseTarget struct {
-	name         string
-	plan         *deletionPlan
-	role         deletionRole
-	beforeDelete func() error
+// Only saved belongs to the serialized deletion state. The latest object
+// supplies the holder, finalizer status and version for this call.
+type releaseTarget[T metav1.Object] struct {
+	name   string
+	saved  *deletionResource
+	latest T
 }
 
-func (t releaseTarget) current(obj metav1.Object, owner provider.Identity) (bool, error) {
-	want := t.plan.identity(t.role)
+func (t *releaseTarget[T]) current(obj metav1.Object, owner provider.Identity) (bool, error) {
+	want := t.saved
 	owned := owner.Owns(obj.GetLabels())
 	if want.Absent {
 		if vm, ok := obj.(*compute.Machine); ok && !owned {
@@ -127,41 +129,47 @@ func (t releaseTarget) current(obj metav1.Object, owner provider.Identity) (bool
 	return false, nil
 }
 
+func readyForDelete(obj metav1.Object) bool {
+	disk, isVolume := obj.(*storage.Volume)
+	return obj.GetDeletionTimestamp() == nil && (!isVolume || disk.Status.Holder == nil)
+}
+
 // A successful DELETE can leave finalizers running. Only a fresh read
 // can confirm release. Never issue a second DELETE after acceptance.
-func remove[T metav1.Object](ctx context.Context, c resources[T], owner provider.Identity, target releaseTarget) error {
+func remove[T metav1.Object](ctx context.Context, c resources[T], plan *deletionPlan, target *releaseTarget[T]) error {
 	name := target.name
 	var conflictedVersion string
 	accepted := false
 	for ctx.Err() == nil {
 		obj, err := c.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return target.plan.markAbsent(target.role)
+			*target.saved = absentResource()
+			return plan.sync()
 		}
 		if err != nil {
 			return centralError(err, "reading "+name+" before deletion")
 		}
-		done, err := target.current(obj, owner)
+		done, err := target.current(obj, plan.owner)
 		if err != nil {
 			return err
 		}
 		if done {
 			return nil
 		}
-		disk, isVolume := any(obj).(*storage.Volume)
-		held := isVolume && disk.Status.Holder != nil
-		if !accepted && !held && obj.GetDeletionTimestamp() == nil {
-			uid, rv := obj.GetUID(), obj.GetResourceVersion()
+		ready := !accepted && readyForDelete(obj)
+		if ready {
+			if err := plan.refresh(ctx); err != nil {
+				return err
+			}
+			if target.saved.Absent {
+				return nil
+			}
+			ready = readyForDelete(target.latest)
+		}
+		if ready {
+			uid, rv := target.latest.GetUID(), target.latest.GetResourceVersion()
 			if conflictedVersion != "" && conflictedVersion == rv {
 				return status.Error(codes.Aborted, "conflict deleting "+name)
-			}
-			if target.beforeDelete != nil {
-				if err := target.beforeDelete(); err != nil {
-					return err
-				}
-			}
-			if target.plan.identity(target.role).Absent {
-				continue
 			}
 			err := c.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
 			if err == nil || apierrors.IsNotFound(err) {

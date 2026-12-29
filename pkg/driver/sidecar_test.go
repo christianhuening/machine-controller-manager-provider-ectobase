@@ -9,7 +9,7 @@ import (
 	"io"
 	"maps"
 	"net"
-	"net/http/httptest"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,7 +41,7 @@ import (
 // exerciseSidecar runs the built MCM provider with seed and Shoot APIs on
 // the disposable simulator cluster. The driver's only Central credentials
 // still come from the tenant Secret. No kubelet or OS runs in this test.
-func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, registry *httptest.Server) {
+func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, registry *registryServer) {
 	t.Helper()
 	ctx := t.Context()
 	cfg := env.Central().Config()
@@ -106,6 +106,13 @@ func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, 
 		t.Fatal(err)
 	}
 	url := config.Spec.Source.Image.Reference
+	_, digest, ok := strings.Cut(url, "@")
+	if !ok || digest == "" {
+		t.Fatal("expected a digest-pinned bootstrap image")
+	}
+	tag := "mcm-" + string(seed.UID)
+	registry.checkManifest(t, http.MethodGet, tag, http.StatusOK)
+	registry.checkManifest(t, http.MethodGet, digest, http.StatusOK)
 	art, err := ocidisk.Resolve(ctx, url, "", ocidisk.Options{Client: registry.Client(), Auth: &ocidisk.Auth{Username: "reader", Password: "pull-only"}})
 	if err != nil {
 		t.Fatal(err)
@@ -161,9 +168,34 @@ func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, 
 		t.Fatal("bootstrap token still valid after MCM marked the worker Running")
 	}
 
+	// Force the real MCM to persist a failed deletion response after the
+	// Central Machine has gone, then let its next provider call recover.
+	registry.blockDeletes.Store(true)
+	defer registry.blockDeletes.Store(false)
 	if err := api.Delete(ctx, seed); err != nil {
 		t.Fatal(err)
 	}
+	if err := wait.PollUntilContextTimeout(ctx, time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		if err := api.Get(ctx, key, seed); err != nil {
+			return false, err
+		}
+		op := seed.Status.LastOperation
+		return op.State == machine.MachineStateFailed && op.Type == machine.MachineOperationDelete && strings.Contains(op.Description, "removing bootstrap manifest"), nil
+	}); err != nil {
+		t.Fatalf("MCM did not report registry outage: %v (operation %q)", err, seed.Status.LastOperation.Description)
+	}
+	state := seed.Status.LastKnownState
+	if !strings.Contains(state, `"machine":{"absent":true}`) || !strings.Contains(state, string(config.UID)) ||
+		strings.Contains(state, token) || strings.Contains(state, digest) {
+		t.Fatal("expected MCM to persist the deletion identities without bootstrap data")
+	}
+	if err := api.Get(ctx, tenantKey, &compute.Machine{}); !apierrors.IsNotFound(err) {
+		t.Fatal("registry cleanup ran before Machine release")
+	}
+	if err := api.Get(ctx, client.ObjectKeyFromObject(config), &storage.Volume{}); err != nil {
+		t.Fatal("lost the bootstrap Volume during a registry outage")
+	}
+	registry.blockDeletes.Store(false)
 	if err := wait.PollUntilContextTimeout(ctx, time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
 		err := api.Get(ctx, key, seed)
 		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
@@ -176,6 +208,8 @@ func exerciseSidecar(t *testing.T, env *sim.Env, req *mcm.CreateMachineRequest, 
 	if err := api.Get(ctx, tenantKey, &compute.Machine{}); !apierrors.IsNotFound(err) {
 		t.Fatal("orphan Machine after MCM deletion")
 	}
+	registry.checkManifest(t, http.MethodGet, tag, http.StatusNotFound)
+	registry.checkManifest(t, http.MethodGet, digest, http.StatusNotFound)
 	for _, disk := range vm.Spec.Volumes {
 		if err := api.Get(ctx, client.ObjectKey{Namespace: tenantKey.Namespace, Name: disk.VolumeRef.Name}, &storage.Volume{}); !apierrors.IsNotFound(err) {
 			t.Fatal("orphan Volume after MCM deletion")

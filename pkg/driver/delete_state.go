@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	mcm "github.com/gardener/machine-controller-manager/pkg/util/provider/driver"
 	"github.com/gardener/machine-controller-manager/pkg/util/provider/machinecodes/codes"
@@ -27,21 +28,39 @@ const (
 )
 
 type deletionResource struct {
+	Unread bool      `json:"unread,omitempty"`
 	Absent bool      `json:"absent,omitempty"`
 	UID    types.UID `json:"uid,omitempty"`
 }
 
 func absentResource() deletionResource { return deletionResource{Absent: true} }
 
-func presentResource(uid types.UID) (deletionResource, error) {
-	if uid == "" {
-		return deletionResource{}, status.Error(codes.Unavailable, "central resource has no UID")
+func (r deletionResource) valid() bool {
+	if r.Unread {
+		return !r.Absent && r.UID == ""
 	}
-	return deletionResource{UID: uid}, nil
+	return r.Absent == (r.UID == "")
 }
 
-func (r deletionResource) valid() bool {
-	return r.Absent && r.UID == "" || !r.Absent && r.UID != ""
+// A foreign object rules out adopting an owned object there later. It
+// cannot prove that a previously observed UID is gone (labels can change).
+func (r *deletionResource) observeForeign() {
+	if r.Unread {
+		*r = absentResource()
+	}
+}
+
+func (r *deletionResource) observeUID(uid types.UID, name string) error {
+	switch {
+	case uid == "":
+		return status.Error(codes.Unavailable, "central resource has no UID")
+	case r.Absent:
+		return status.Error(codes.Aborted, name+" reappeared during deletion")
+	case !r.Unread && r.UID != uid:
+		return status.Error(codes.Aborted, name+" identity changed during deletion")
+	}
+	*r = deletionResource{UID: uid}
+	return nil
 }
 
 type deletionState struct {
@@ -52,12 +71,10 @@ type deletionState struct {
 }
 
 func (s deletionState) valid() bool {
+	if s.Machine.Unread && s.Root.Unread && s.Bootstrap.Unread {
+		return false
+	}
 	return s.Owner != "" && s.Machine.valid() && s.Root.valid() && s.Bootstrap.valid()
-}
-
-type deletionSnapshot struct {
-	Machine, Root, Bootstrap deletionResource
-	bootstrap                *storage.Volume
 }
 
 // deletionPlan carries the identities that MCM persists between retries.
@@ -69,7 +86,8 @@ type deletionPlan struct {
 	response *mcm.DeleteMachineResponse
 	state    deletionState
 
-	bootstrap *storage.Volume
+	machine         releaseTarget[*compute.Machine]
+	root, bootstrap releaseTarget[*storage.Volume]
 }
 
 func deletionOwner(ns string, owner provider.Identity) string {
@@ -101,8 +119,8 @@ func (p *deletionPlan) sync() error {
 	return nil
 }
 
-func newDeletionPlan(ctx context.Context, s *scope, owner provider.Identity, raw string, response *mcm.DeleteMachineResponse) (*deletionPlan, error) {
-	state, replay, err := decodeDeletionState(raw)
+func newDeletionPlan(ctx context.Context, s *scope, owner provider.Identity, response *mcm.DeleteMachineResponse) (*deletionPlan, error) {
+	state, replay, err := decodeDeletionState(response.LastKnownState)
 	if err != nil {
 		return nil, err
 	}
@@ -110,150 +128,78 @@ func newDeletionPlan(ctx context.Context, s *scope, owner provider.Identity, raw
 	if replay && state.Owner != wantOwner {
 		return nil, status.Error(codes.FailedPrecondition, "deletion state belongs to another Machine")
 	}
-	p := &deletionPlan{scope: s, owner: owner, response: response, state: state}
-	current, err := p.observe(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if !replay {
-		p.state = deletionState{
-			Owner: wantOwner, Machine: current.Machine,
-			Root: current.Root, Bootstrap: current.Bootstrap,
-		}
-		p.use(current)
-		return p, p.sync()
+		unread := deletionResource{Unread: true}
+		state = deletionState{Owner: wantOwner, Machine: unread, Root: unread, Bootstrap: unread}
 	}
-	if err := p.accept(current); err != nil {
-		return nil, err
-	}
-	return p, nil
-}
-
-func (p *deletionPlan) observe(ctx context.Context) (deletionSnapshot, error) {
-	var out deletionSnapshot
-	machines := p.scope.client.ComputeV1alpha1().Machines(p.scope.ns)
-	vm, err := machines.Get(ctx, p.owner.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		out.Machine = absentResource()
-	} else if err != nil {
-		return out, centralError(err, "checking central Machine identity")
-	} else if !p.owner.Owns(vm.Labels) {
-		if err := checkReplacement(vm, p.owner, vm.Name); err != nil {
-			return out, err
-		}
-		if p.state.Machine.valid() && !p.state.Machine.Absent {
-			return out, status.Error(codes.Aborted, "central Machine identity changed during deletion")
-		}
-		out.Machine = absentResource()
-	} else {
-		out.Machine, err = presentResource(vm.UID)
-		if err != nil {
-			return out, err
-		}
-	}
-
-	volumes := p.scope.client.StorageV1alpha1().Volumes(p.scope.ns)
-	readVolume := func(role string) (deletionResource, *storage.Volume, error) {
-		name := p.owner.VolumeName(role)
-		v, err := volumes.Get(ctx, name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return absentResource(), nil, nil
-		}
-		if err != nil {
-			return deletionResource{}, nil, centralError(err, "checking "+role+" Volume identity")
-		}
-		if !p.owner.Owns(v.Labels) {
-			return deletionResource{}, nil, checkReplacement(v, p.owner, name)
-		}
-		identity, err := presentResource(v.UID)
-		return identity, v, err
-	}
-	if out.Root, _, err = readVolume("root"); err != nil {
-		return out, err
-	}
-	if out.Bootstrap, out.bootstrap, err = readVolume("bootstrap"); err != nil {
-		return out, err
-	}
-	return out, nil
-}
-
-func advanceDeletion(want *deletionResource, got deletionResource, name string) error {
-	if want.Absent {
-		if got.Absent {
-			return nil
-		}
-		return status.Error(codes.Aborted, name+" reappeared during deletion")
-	}
-	if got.Absent {
-		*want = absentResource()
-		return nil
-	}
-	if want.UID != got.UID {
-		return status.Error(codes.Aborted, name+" identity changed during deletion")
-	}
-	return nil
-}
-
-func (p *deletionPlan) accept(current deletionSnapshot) error {
-	next := p.state
-	if err := advanceDeletion(&next.Machine, current.Machine, "central Machine"); err != nil {
-		return err
-	}
-	if err := advanceDeletion(&next.Root, current.Root, "root Volume"); err != nil {
-		return err
-	}
-	if err := advanceDeletion(&next.Bootstrap, current.Bootstrap, "bootstrap Volume"); err != nil {
-		return err
-	}
-	p.state = next
-	p.use(current)
-	return p.sync()
-}
-
-func (p *deletionPlan) use(current deletionSnapshot) {
-	p.bootstrap = current.bootstrap
+	p := &deletionPlan{scope: s, owner: owner, response: response, state: state}
+	p.machine = releaseTarget[*compute.Machine]{name: owner.Name, saved: &p.state.Machine}
+	p.root = releaseTarget[*storage.Volume]{name: owner.VolumeName("root"), saved: &p.state.Root}
+	p.bootstrap = releaseTarget[*storage.Volume]{name: owner.VolumeName("bootstrap"), saved: &p.state.Bootstrap}
+	return p, p.refresh(ctx)
 }
 
 func (p *deletionPlan) refresh(ctx context.Context) error {
-	current, err := p.observe(ctx)
-	if err != nil {
-		return err
+	// If a later read fails, return the identities already learned. An
+	// explicit unread slot is distinct from a missing or malformed field.
+	before := p.state
+	err := p.observe(ctx)
+	if before != p.state {
+		if syncErr := p.sync(); syncErr != nil {
+			return syncErr
+		}
 	}
-	return p.accept(current)
+	return err
 }
 
-type deletionRole uint8
-
-const (
-	deletionMachine deletionRole = iota
-	deletionRoot
-	deletionBootstrap
-)
-
-func (p *deletionPlan) identity(role deletionRole) deletionResource {
-	switch role {
-	case deletionMachine:
-		return p.state.Machine
-	case deletionRoot:
-		return p.state.Root
-	default:
-		return p.state.Bootstrap
-	}
-}
-
-func (p *deletionPlan) markAbsent(role deletionRole) error {
-	identity := p.identity(role)
-	if identity.Absent {
+func (p *deletionPlan) observeVolume(ctx context.Context, disk *releaseTarget[*storage.Volume]) error {
+	volumes := p.scope.client.StorageV1alpha1().Volumes(p.scope.ns)
+	v, err := volumes.Get(ctx, disk.name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		disk.latest = nil
+		*disk.saved = absentResource()
 		return nil
 	}
-	switch role {
-	case deletionMachine:
-		p.state.Machine = absentResource()
-	case deletionRoot:
-		p.state.Root = absentResource()
-	default:
-		p.state.Bootstrap = absentResource()
-		p.bootstrap = nil
+	if err != nil {
+		return centralError(err, "checking Volume identity for "+disk.name)
 	}
-	return p.sync()
+	if !p.owner.Owns(v.Labels) {
+		disk.saved.observeForeign()
+		return checkReplacement(v, p.owner, disk.name)
+	}
+	disk.latest = v
+	return disk.saved.observeUID(v.UID, disk.name)
+}
+
+func (p *deletionPlan) observe(ctx context.Context) error {
+	if err := p.observeVolume(ctx, &p.root); err != nil {
+		return err
+	}
+	if err := p.observeVolume(ctx, &p.bootstrap); err != nil {
+		return err
+	}
+
+	// Check for a replacement referencing these disks as close as possible
+	// to deletion. Central may not have published a holder yet.
+	machines := p.scope.client.ComputeV1alpha1().Machines(p.scope.ns)
+	vm, err := machines.Get(ctx, p.machine.name, metav1.GetOptions{})
+	p.machine.latest = vm
+	if apierrors.IsNotFound(err) {
+		p.state.Machine = absentResource()
+		return nil
+	}
+	if err != nil {
+		return centralError(err, "checking central Machine identity")
+	}
+	if !p.owner.Owns(vm.Labels) {
+		p.state.Machine.observeForeign()
+		if err := checkReplacement(vm, p.owner, vm.Name); err != nil {
+			return err
+		}
+		if p.state.Machine.UID != "" {
+			return status.Error(codes.Aborted, "central Machine identity changed during deletion")
+		}
+		return nil
+	}
+	return p.state.Machine.observeUID(vm.UID, "central Machine")
 }

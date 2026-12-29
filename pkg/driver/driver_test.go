@@ -672,15 +672,42 @@ func TestHeldVolumePreventsCompletion(t *testing.T) {
 	}
 }
 
-func privateRegistry(t *testing.T) *httptest.Server {
+type registryServer struct {
+	*httptest.Server
+	blockDeletes atomic.Bool
+}
+
+func (server *registryServer) checkManifest(t *testing.T, method, name string, want int) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, server.URL+"/v2/private/bootstrap/manifests/"+name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("writer", "password")
+	res, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != want {
+		t.Fatalf("%s manifest returned %d, want %d", method, res.StatusCode, want)
+	}
+}
+
+func privateRegistry(t *testing.T) *registryServer {
 	t.Helper()
 	handler := registryserver.New(registryserver.Logger(log.New(io.Discard, "", 0)))
-	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	registry := &registryServer{}
+	registry.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, password, ok := r.BasicAuth()
 		reader := user == "reader" && password == "pull-only" && (r.Method == http.MethodGet || r.Method == http.MethodHead)
 		if !ok || !reader && (user != "writer" || password != "password") {
 			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodDelete && registry.blockDeletes.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		handler.ServeHTTP(w, r)

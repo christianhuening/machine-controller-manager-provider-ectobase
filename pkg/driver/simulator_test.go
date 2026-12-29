@@ -198,19 +198,7 @@ func TestCentralSimulator(t *testing.T) {
 			t.Errorf("volume %s remains: %v", v.Name, err)
 		}
 	}
-	check, err := http.NewRequestWithContext(ctx, http.MethodGet, registry.URL+"/v2/private/bootstrap/manifests/mcm-original-uid", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	check.SetBasicAuth("writer", "password")
-	res, err := registry.Client().Do(check)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusNotFound {
-		t.Errorf("bootstrap manifest remains: %d", res.StatusCode)
-	}
+	registry.checkManifest(t, http.MethodGet, "mcm-original-uid", http.StatusNotFound)
 }
 
 // tenantToken installs the documented role. Only fixture setup, inspection
