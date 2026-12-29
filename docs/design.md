@@ -24,7 +24,19 @@ Reserve worker names and disk names for the provider. A [Machine volume referenc
 
 Each `DeleteMachine` call gives the VM, registry cleanup and both disks a shared two-minute budget, shortened by caller cancellation. The driver polls once per second while a finalizer or disk holder remains. It checks the owner on each read and sends UID and resource version preconditions on each DELETE. It may retry a conflict after observing a new resource version on the same owned object. A changed identity stops the attempt. After an accepted DELETE it waits for absence. A stall returns a retryable error to MCM, leaving Central in charge of release and fencing.
 
-After VM release the driver records each disk’s UID or its absence. It refuses to delete a disk created during registry cleanup, even if its labels match. The driver checks for a replacement Machine before removing the manifest and before every disk DELETE, including conflict retries. A replacement can already reference a disk before Central records its holder. Each check also confirms that previously released disks are still absent. The driver repeats these checks before returning success. These reads cannot make changes to different Kubernetes objects atomic. Reserve the worker namespace and generated disk names for the provider. Central remains responsible for fencing and attachment safety.
+Before the first destructive write, the driver reads the Central Machine and both Volumes. It validates the bootstrap image reference and retains that digest in memory for the call. If the bootstrap Volume and tag disappear while Central finalizes the Machine, the driver can still remove the digest. A later call cannot recover a digest when both the Volume and tag are already gone.
+
+The versioned `DeleteMachineResponse.LastKnownState` binds these observations to a fingerprint of tenant namespace, seed Machine name, original seed UID and cluster ID. It contains no credentials, repository details, bootstrap contents or image references. Once the driver learns an identity, it returns the observations even if a later read fails. An unrelated legacy state is replaced after the first observation. Malformed or unsupported Ectobase deletion states stop cleanup.
+
+- **Unread** means no successful observation yet. The driver must resolve every unread entry before writing.
+- **UID** identifies an owned object. A different UID stops cleanup. A fresh NotFound advances the entry to absent. A loss of ownership alone cannot erase a recorded UID.
+- **Absent** rules out adopting an owned object under this name later. The driver records this on NotFound or if the first object belongs to another owner.
+
+The driver rechecks both disks and then the Machine before deleting the manifest or any Central object, including on conflict retries. A replacement Machine may already reference a disk before Central records its holder. The driver always preserves the replacement and blocks cleanup if it references either old disk. An unrelated Machine may coexist with cleanup when the original was already absent.
+
+Protection across calls depends on the state MCM saves and replays. [MCM v0.63.1 may skip a status update](https://github.com/gardener/machine-controller-manager/blob/v0.63.1/pkg/util/provider/machinecontroller/machine_util.go#L843-L887) for similar repeated failures because its comparison ignores changes to `LastKnownState`. A skipped or failed write can leave older observations or none at all. The orphan safety controller constructs a synthetic Machine without status. Both orphan and stale-node cleanup ignore the response. A retry without saved observations relies on the ownership, holder, replacement and UID checks within that call and the resource version preconditions on each DELETE.
+
+The driver repeats the checks before returning success. These reads cannot make changes to different Kubernetes objects atomic. Reserve the worker namespace and generated disk names for the provider. Central remains responsible for fencing and attachment safety.
 
 ## Why a second disk
 
